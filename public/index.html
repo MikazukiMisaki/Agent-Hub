@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f4f5f8" />
+    <meta name="description" content="Agent Hub — a local-first workspace for coordinating coding agents." />
+    <title>Agent Hub · Multi-Agent Control Plane</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/workspace.css" />
+    <link rel="stylesheet" href="/git.css" />
+    <link rel="stylesheet" href="/agents.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside id="sidebar" class="sidebar"></aside>
+      <main class="main-shell">
+        <header id="topbar" class="topbar"></header>
+        <section id="content" class="content"></section>
+        <section id="command-dock" class="command-dock"></section>
+      </main>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

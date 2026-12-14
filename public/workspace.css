@@ -1,0 +1,151 @@
+/* Workspace navigation and the persistent Ask composer. */
+.overview-heading, .focus-top, .scope-heading, .focus-footer, .focus-team, .focus-team > span, .focus-footer button, .focus-label { display: flex; align-items: center; }
+.overview-heading, .focus-top, .scope-heading { justify-content: space-between; gap: 14px; }
+.overview-heading { margin-bottom: 18px; }
+.overview-heading h1, .project-focus h2 { margin: 0; font: 650 clamp(20px, 2.2vw, 28px)/1.2 'Segoe UI', sans-serif; letter-spacing: -.65px; }
+.project-focus { color: #f9faff; background: radial-gradient(ellipse at 98% 20%, #414987 0, transparent 51%), linear-gradient(118deg,#192039,#242c55); border-radius: 17px; padding: 20px 24px 0; box-shadow: var(--shadow); }
+.focus-label { gap: 8px; color: #b9c5f9; font-size: 10.5px; font-weight: 600; letter-spacing: 1.6px; }
+.focus-label .pulse-dot { background: #75e0ba; }
+.project-focus h2 { margin: 8px 0 12px; overflow-wrap: anywhere; }
+.project-focus button { cursor: pointer; border: 0; color: #d7dfff; background: none; padding: 0; gap: 8px; font-size: 13px; font-weight: 500; }
+.project-focus button:hover { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
+.project-focus .icon { width: 16px; height: 16px; }
+.focus-team { flex-wrap: wrap; }
+.focus-brand { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 50%; background: #fff; border: 2px solid #252d4f; color: #252d4f; }
+.focus-brand + .focus-brand { margin-left: -4px; }
+.focus-brand .brand-icon { width: 16px; height: 16px; filter: none !important; }
+.focus-chart { display: grid; align-content: center; justify-items: center; position: relative; flex: none; width: 102px; height: 102px; border-radius: 50%; background: conic-gradient(#83e5cc var(--completion), #ffffff20 0); }
+.focus-chart::before { content: ''; position: absolute; inset: 6px; border-radius: 50%; background: #303967; }
+.focus-chart strong, .focus-chart small { z-index: 1; }
+.focus-chart strong { font-size: 22px; }
+.focus-chart small { font-size: 11px; color: #cfdaff; }
+.focus-footer { gap: 10px 24px; flex-wrap: wrap; border-top: 1px solid #ffffff21; margin-top: 16px; padding-block: 13px; }
+.focus-footer button:last-child { margin-left: auto; }
+.scope-heading { margin: 22px 0 10px; font-weight: 600; }
+.scope-heading small { font-weight: 400; color: var(--muted); }
+.app-shell .metric-grid { margin-top: 0; }
+.metric-card { cursor: pointer; text-align: left; min-height: 108px; padding: 14px; }
+.metric-card:hover { border-color: var(--blue); }
+.metric-card > strong { margin-top: 3px; }
+.app-shell .metric-card > small { font-size: 12px; }
+.app-shell .metric-card-top { color: var(--text-soft); }
+.app-shell .panel-heading .text-button { font-size: 13px; }
+.agent-mini-list, .approval-preview-list { grid-template-columns: minmax(0, 1fr); }
+.agent-mini, .approval-preview { min-width: 0; }
+.app-shell .agent-mini-copy strong, .app-shell .approval-preview strong { font-size: 14px; }
+.app-shell .agent-mini-copy small, .app-shell .approval-preview small, .app-shell .agent-availability { font-size: 12px; }
+.metric-card { display: flex; align-items: flex-start; flex-direction: column; }
+.metric-card .metric-card-top { min-height: 34px; width: 100%; gap: 5px; }
+.metric-card .metric-icon { flex: none; }
+.app-shell .task-main strong { font-size: 14px; }
+.app-shell .task-row { min-width: 0; }
+/* Leave room for the sticky Ask composer when focusing or revealing a task. */
+.app-shell :is(.task-row, .kanban-card) { scroll-margin-block: 76px 100px; }
+.app-shell .panel-footer { flex-wrap: wrap; gap: 7px; }
+.app-shell .task-list { min-width: 0; }
+.detail-meta, .ask-source { flex-wrap: wrap; }
+.detail-event-list > div, .message-bubble { min-width: 0; }
+.app-shell .kanban-column, .app-shell .kanban-card { min-width: 0; overflow-wrap: anywhere; }
+.app-shell .kanban-card p, .app-shell .kanban-card-footer { font-size: 13px; }
+.app-shell .kanban-board { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.app-shell .kanban-card .task-card-tags { flex-wrap: wrap; gap: 5px; }
+.app-shell .filter-strip .select-control { min-width: 0; max-width: min(100%,270px); }
+.app-shell .approval-body { font: 13px/1.65 'Segoe UI',sans-serif; }
+.app-shell .approval-card-actions { flex-wrap: wrap; }
+.workflow-path { margin: 0 0 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.workflow-path > span { display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; border-radius: 8px; background: var(--panel-soft); color: var(--muted); }
+.workflow-path > span.current { background: var(--blue-soft); color: var(--blue); font-weight: 600; }
+.workflow-path > span.done { background: var(--green-soft); color: var(--green); }
+.workflow-path .icon { width: 14px; height: 14px; }
+.workflow-path > small { font-size: 12px; color: var(--muted); }
+@media (max-width: 1250px) {
+  .app-shell .kanban-board { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 680px) {
+  .app-shell .kanban-board { grid-template-columns: 1fr; }
+  .overview-heading h1 { font-size: 18px; }
+  .project-focus { padding: 16px 14px 0; }
+  .focus-chart { width: 78px; height: 78px; }
+  .focus-chart strong { font-size: 17px; }
+  .focus-chart small { font-size: 10px; }
+  .focus-footer { gap: 12px; }
+  .focus-footer button:last-child { margin-left: 0; }
+  .app-shell .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .overview-heading, .focus-top { flex-wrap: wrap; }
+  .focus-top { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+  .project-focus h2 { font-size: 17px; }
+  .focus-team { font-size: 12px; }
+  .app-shell .overview-heading .button { font-size: 13px; }
+  .app-shell .panel-heading h3 { font-size: 14px; }
+  .app-shell .panel-heading { gap: 8px; flex-wrap: wrap; }
+  .app-shell .task-row { grid-template-columns: 4px minmax(0,1fr) auto 12px; }
+  .app-shell .task-row .task-owner { display: none; }
+  .app-shell .approval-grid, .app-shell .provider-grid { grid-template-columns: minmax(0,1fr); }
+}
+[hidden] { display: none !important; }
+.sidebar { position: sticky; top: 0; height: 100dvh; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.sidebar > * { flex-shrink: 0; }
+.top-project { min-width: 0; max-width: min(26vw, 300px); }
+.top-project select { cursor: pointer; min-width: 0; width: 100%; color: var(--text-soft); background: transparent; border: 0; text-overflow: ellipsis; }
+.top-project option { background: var(--panel); }
+.app-shell .eyebrow, .app-shell .nav-caption { font-size: 11px; letter-spacing: 1.4px; }
+.app-shell .page-heading p, .app-shell .metric-card-top, .app-shell .metric-card > small, .app-shell .task-main small, .app-shell .task-owner, .app-shell .row-time { font-size: 13px; }
+.app-shell .page-heading { margin-bottom: 20px; }
+.app-shell .task-owner span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.app-shell .status-badge { font-size: 12px; }
+.modal-card, .modal-form, .modal-form label, .modal-header > div { min-width: 0; }
+.modal-header h2, .detail-description, .detail-event-list span, .ask-turn, .ask-intro, .ask-settings p { overflow-wrap: anywhere; }
+.modal-form .toggle-line { font-size: 13px !important; }
+.modal-form .modal-footnote, .modal-form .modal-summary { font-size: 13px; line-height: 1.55; }
+.modal-form .form-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.modal-backdrop { grid-template-columns: minmax(0,1fr); }
+.ask-settings { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; padding: 18px; margin-bottom: 24px; }
+.ask-settings div { flex: 1; min-width: 160px; }
+.ask-settings p { margin: 4px 0; font-size: 14px; color: var(--text-soft); }
+.ask-settings small, .ask-intro p, .ask-panel small { color: var(--muted); }
+.command-dock { z-index: 4; gap: 10px; padding-block: 11px; }
+.ask-toggle { display: flex; align-items: center; text-align: left; flex-shrink: 0; gap: 10px; cursor: pointer; background: none; padding: 0; border: 0; }
+.command-mark { flex: none; width: 36px; height: 36px; background: linear-gradient(145deg, #8679ed, #476bd9); color: white; box-shadow: 0 4px 12px #536fe432; }
+.command-mark .icon { width: 20px; height: 20px; }
+.app-shell .command-label strong { font-size: 14px; }
+.app-shell .command-label small { max-width: 180px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; color: var(--muted); }
+.command-dock .command-form { max-width: 780px; gap: 6px; min-width: 0; padding: 6px 7px 6px 12px; border-radius: 14px; }
+.command-form:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft); }
+.command-form textarea { flex: 1; min-width: 0; color: var(--text); outline: 0; border: 0; background: none; resize: none; field-sizing: content; font-size: 14px; line-height: 21px; max-height: 105px; min-height: 24px; }
+.command-form textarea::placeholder { color: var(--muted); }
+.command-form kbd { font: 11px 'Segoe UI', sans-serif; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
+.command-form button { width: 33px; height: 33px; flex: none; background: #526cde; }
+.command-form button[data-action=ask-stop] .icon { transform: none; }
+.ask-panel { position: absolute; right: clamp(10px, 3vw, 38px); bottom: calc(100% + 6px); width: min(650px, calc(100% - 38px)); display: flex; flex-direction: column; max-height: min(580px, calc(100dvh - 215px)); border: 1px solid var(--line-strong); box-shadow: 0 16px 56px #18213b24, var(--shadow); background: var(--panel); border-radius: 18px; overflow: hidden; }
+.ask-header, .ask-source, .ask-pending, .ask-panel .command-suggestions { display: flex; align-items: center; gap: 9px; }
+.ask-header { border-bottom: 1px solid var(--line); padding: 12px 16px; flex-wrap: wrap; font-size: 14px; }
+.ask-header .select-control { flex: 1; min-width: 100px; width: 0; font-size: 13px; margin: 0 4px; }
+.ask-header .text-button, .ask-turn .text-button { font-size: 12px; }
+.ask-thread { overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; scrollbar-width: thin; }
+.ask-turn, .ask-intro { font-size: 14px; line-height: 1.6; }
+.ask-turn + .ask-turn { margin-top: 18px; }
+.ask-turn p, .ask-intro p { margin: 6px 0 0; white-space: pre-wrap; }
+.ask-question { width: fit-content; max-width: 90%; background: var(--blue-soft); color: var(--text); border-radius: 13px 13px 2px 13px; padding: 8px 13px; margin: 0 0 13px auto; white-space: pre-wrap; }
+.ask-source, .ask-pending { color: var(--blue); font-size: 12px; gap: 6px; }
+.ask-source b { font-weight: 600; }
+.ask-source span { color: var(--muted); white-space: nowrap; }
+.ask-source .text-button { margin-left: auto; flex: none; }
+.ask-pending .icon { animation: ask-pulse 1s ease-in-out infinite alternate; }
+@keyframes ask-pulse { to { opacity: .35; transform: scale(.75); } }
+.ask-warning { color: var(--orange); font-size: 13px; margin-top: 5px; }
+.ask-panel .command-suggestions { flex-wrap: wrap; border-top: 1px solid var(--line); padding: 11px 16px; gap: 6px; }
+.app-shell .command-suggestions button { background: var(--panel); font-size: 12px; color: var(--text-soft); min-height: 30px; }
+.app-shell .command-suggestions button:hover { color: var(--blue); background: var(--blue-soft); }
+@media (max-width: 780px) {
+  .app-shell .top-project { display: none; }
+  .command-form kbd { display: none; }
+  .app-shell .command-label small { max-width: 125px; }
+}
+@media (max-width: 620px) {
+  .modal-form .form-grid { grid-template-columns: minmax(0,1fr); }
+  .command-label, .ask-header strong, .ask-panel .command-suggestions small { display: none; }
+  .ask-panel { width: calc(100% - 16px); right: 8px; max-height: min(65dvh,calc(100dvh - 145px)); }
+  .ask-header, .ask-panel .command-suggestions, .ask-thread { padding: 10px; }
+  .command-dock { gap: 4px; }
+  .command-form textarea { font-size: 13px; }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "agent-hub-local",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "repository": "github:MikazukiMisaki/Agent-Hub",
+  "type": "module",
+  "description": "Local-first, multi-agent collaboration control plane",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev": "node --watch server/index.mjs",
+    "test": "node --test"
+  }
+}
