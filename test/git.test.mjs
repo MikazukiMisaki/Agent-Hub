@@ -37,6 +37,29 @@ async function fixture(id) {
   return { repo,origin };
 }
 
+test('Report acceptance closes the exact issue without a PR and refuses unpublished files',async()=>{
+  const {repo}=await fixture('report');
+  const cwd=path.join(root,'report-worktree');
+  await git(repo,['worktree','add','-b','agent-hub/report',cwd,'main']);
+  await git(repo,['remote','set-url','--push','origin','https://github.com/test/fixture.git']);
+  db.prepare(`INSERT INTO tasks (id,project_id,title,source,status,worktree,branch,created_at,updated_at,issue_number,issue_url)
+    VALUES ('report','report','Research','github','awaiting_review',?,'agent-hub/report','','',11,'https://github.com/test/fixture/issues/11')`).run(cwd);
+  db.exec(`INSERT INTO approvals (id,task_id,kind,title,body,status,created_at) VALUES ('report','report','acceptance','Report','Findings','pending','')`);
+  const file=path.join(cwd,'notes.md');
+  writeFileSync(file,'Undelivered');
+  await assert.rejects(decideApproval('report','accept-report'),/unpublished/);
+  rmSync(file);
+  await decideApproval('report','accept-report');
+  let closed=false;
+  await processDelivery('report',()=>{},{command:async (_,args)=>{
+    assert.equal(args[0],'issue');assert.equal(args[2],'11');assert.equal(args[4],'test/fixture');
+    if(args[1]==='close') closed=true;
+    return JSON.stringify({state:closed?'CLOSED':'OPEN'});
+  }});
+  assert.equal(getTask('report').status,'completed',getTask('report').delivery_error);
+  assert.equal(getTask('report').issue_closed,1);
+});
+
 test('Automatic delivery gates merge on review, CI, human acceptance and exact PR head, then resumes issue closure',async()=>{
   const {repo,origin}=await fixture('automatic');
   const cwd=path.join(root,'reviewed');

@@ -46,6 +46,8 @@ npm start
 
 ## 手动交付
 
+单成员处理的 GitHub 调研、答疑等纯报告任务，可以选择「验收报告并关闭 Issue」。已验收的报告也可以从详情页关单。系统会核对仓库、任务分支和工作区，有未交付的变更时保留 Issue。
+
 打开 **Overview → Recent tasks** 或 **Task board**，点击任务。**Completed** 表示本地已验收。Git 提交、推送、PR 和合并各有自己的状态。
 
 1. 点击 **Commit, push & create PR**。预览会显示任务分支、目标仓库、目标分支、文件差异和预填的提交说明。可修改 PR 标题和正文，或勾选 **Create as draft**。关联 Issue 时默认写入 `Refs #编号`。

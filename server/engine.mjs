@@ -5,7 +5,7 @@ import { runAgent, recoverInterruptedRuns, stopRun, getRunningRun } from './adap
 import { runCommand, slug } from './util.mjs';
 import { reworkLimit, teamPipeline } from './pipeline.mjs';
 import { assertGitIdle } from './git.mjs';
-import { fetchBase, pumpDeliveries, rework, validateDelivery } from './delivery.mjs';
+import { checkReport, fetchBase, pumpDeliveries, rework, validateDelivery } from './delivery.mjs';
 
 const MAX_PARALLEL = Math.max(1, Number(process.env.AGENT_HUB_MAX_PARALLEL || 2));
 const activeTasks = new Set();
@@ -170,7 +170,7 @@ export function updateProject(projectId, input) {
   if (next.auto_pipeline) teamPipeline(next.team_id);
   validateDelivery(next);
   if (['base_ref','github_repo','auto_delivery','team_id'].some(key=>next[key]!==current[key]) &&
-      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done') OR (stage<>'' AND status IN ('running','queued')))` ).get(projectId)) {
+      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done','reported') OR (stage<>'' AND status IN ('running','queued')))` ).get(projectId)) {
     throw new Error('Finish active workflows before changing the delivery target or team.');
   }
   db.prepare('UPDATE projects SET name=?,github_repo=?,base_ref=?,auto_sync=?,auto_dispatch=?,auto_pipeline=?,rework_limit=?,team_id=?,auto_delivery=?,updated_at=? WHERE id=?')
@@ -367,7 +367,7 @@ export function getTask(taskId) {
 }
 
 export function listApprovals() {
-  return db.prepare(`SELECT ap.*,t.title AS task_title,t.issue_url,t.issue_number,t.project_id,t.pr_url,t.delivery_state,t.delivery_head,t.stage,p.name AS project_name
+  return db.prepare(`SELECT ap.*,t.title AS task_title,t.issue_url,t.issue_number,t.issue_closed,t.project_id,t.pr_url,t.delivery_state,t.delivery_head,t.stage,p.name AS project_name
     FROM approvals ap JOIN tasks t ON t.id=ap.task_id JOIN projects p ON p.id=t.project_id
     ORDER BY CASE ap.status WHEN 'pending' THEN 0 ELSE 1 END, ap.created_at DESC`).all();
 }
@@ -378,8 +378,14 @@ export async function decideApproval(approvalId, decision, note = '') {
   const approval = db.prepare('SELECT * FROM approvals WHERE id=?').get(approvalId);
   if (!approval || approval.status !== 'pending' || publishing.has(approvalId)) throw new Error('审批不存在或已处理');
   assertGitIdle(approval.task_id);
-  if (!['approve', 'reject'].includes(decision)) throw new Error('无效的审批决定');
+  if (!['approve', 'reject','accept-report'].includes(decision)) throw new Error('无效的审批决定');
   if (typeof note !== 'string') throw new Error('Invalid review note.');
+  if (decision==='accept-report') {
+    if (!['acceptance','review'].includes(approval.kind)) throw new Error('Choose a task report.');
+    const task=db.prepare('SELECT * FROM tasks WHERE id=?').get(approval.task_id);
+    approval.reportHead=await checkReport(task);
+    decision='approve';
+  }
   if (approval.kind === 'github_comment' && decision === 'approve') {
     publishing.add(approvalId);
     try {
@@ -406,6 +412,13 @@ function applyDecision(approval, decision, note) {
   if (!updated.changes) throw new Error('审批不存在或已处理');
   if (approval.kind !== 'github_comment') {
     const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(approval.task_id);
+    if (approval.reportHead) {
+      const result=db.prepare(`UPDATE tasks SET status='delivering',delivery_state='report',delivery_head=?,updated_at=?
+        WHERE id=? AND status IN ('awaiting_review','awaiting_approval') AND delivery_state='' AND pr_url='' AND issue_closed=0 AND stage=''`).run(approval.reportHead,now,task.id);
+      if (!result.changes) throw new Error('This report is no longer awaiting acceptance.');
+      recordEvent(task.id,'delivery_accepted','Human Owner',`Accepted report and requested closure of #${task.issue_number}.`);
+      return;
+    }
     if (task.delivery_state === 'ready') {
       if (task.status !== 'awaiting_approval' || approval.kind !== 'review') throw new Error('Delivery is no longer awaiting acceptance.');
       if (decision === 'reject') {

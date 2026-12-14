@@ -832,12 +832,19 @@ function decisionButtons(approval) {
   const merge=!comment && approval.delivery_state==='ready';
   const approve=comment ? '批准并发布' : merge ? tr('Accept & merge','验收并合并') : '批准并完成';
   const reject=comment ? tr('Decline','拒绝') : approval.stage==='review' ? tr('Send back to worker','退回返工') : '要求修改';
-  return `<button class="button button-secondary" data-action="decision" data-decision="reject" data-id="${esc(approval.id)}">${reject}</button><button class="button button-primary" data-action="decision" data-decision="approve" data-id="${esc(approval.id)}">${approve}</button>`;
+  const report=!comment && !approval.stage && !approval.pr_url && approval.issue_number && !approval.issue_closed;
+  return `<button class="button button-secondary" data-action="decision" data-decision="reject" data-id="${esc(approval.id)}">${reject}</button>
+    ${report?`<button class="button button-secondary" data-action="decision" data-decision="accept-report" data-id="${esc(approval.id)}">${tr(`Accept report & close #${approval.issue_number}`,`验收报告并关闭 #${approval.issue_number}`)}</button>`:''}
+    <button class="button button-primary" data-action="decision" data-decision="approve" data-id="${esc(approval.id)}">${approve}</button>`;
 }
 
 function deliveryInfo(task) {
   const labels={publish:tr('Committing, pushing and opening the PR','正在提交、推送并创建 PR'),checks:tr('Waiting for GitHub checks','等待 GitHub 检查'),ready:tr('Review passed · ready for acceptance','审核通过 · 等待验收'),merge:tr('Accepted · checking and merging','已验收 · 正在检查并合并'),close:tr('Merged · closing issue','已合并 · 正在关闭 Issue'),done:tr('Merged','已合并')};
   if (!task.delivery_state) return '';
+  if (['report','reported'].includes(task.delivery_state)) {
+    const closed=task.issue_closed;
+    return `<div class="delivery-note ${task.delivery_error?'blocked':''}">${icon('github')}<span>${closed?tr('Report accepted · issue closed','报告已验收 · Issue 已关闭'):tr('Report accepted · closing issue','报告已验收 · 正在关闭 Issue')} #${task.issue_number}${task.delivery_error?`<br>${esc(task.delivery_error)}`:''}</span></div>`;
+  }
   const issue = !task.issue_number ? '' : task.issue_closed ? tr(` · Issue #${task.issue_number} closed`,` · 已关闭 Issue #${task.issue_number}`) : tr(` · Closes #${task.issue_number} after merge`,` · 合并后关闭 #${task.issue_number}`);
   return `<div class="delivery-note ${task.delivery_error?'blocked':''}">${icon('github')}<span>${labels[task.delivery_state]}${issue}${task.delivery_head && task.delivery_state!=='publish'?` · <code>${esc(task.delivery_head.slice(0,8))}</code>`:''}${task.delivery_error?`<br>${esc(task.delivery_error)} ${task.retry_at?tr('Retry scheduled','将自动重试'):''}`:''}</span></div>`;
 }
@@ -1263,6 +1270,7 @@ function renderTaskModal(taskId) {
       ${task.status==='delivery_failed'?`<button class="button button-primary" data-action="retry-delivery" data-id="${esc(task.id)}">${tr('Retry delivery','重试交付')}</button>`:''}
       ${task.status==='delivery_failed' && task.delivery_state!=='close' && task.delivery_tree?`<button class="button button-secondary" data-action="revise-delivery" data-id="${esc(task.id)}">${tr('Send back to worker','退回返工')}</button>`:''}
       ${task.status==='completed' && !task.delivery_state && task.pr_url?`<button class="button button-primary" data-action="finish-delivery" data-id="${esc(task.id)}">${task.issue_number?tr(`Merge & close #${task.issue_number}`,`合并并关闭 #${task.issue_number}`):tr('Merge PR','合并 PR')}</button>`:''}
+      ${task.status==='completed' && task.issue_number && !task.issue_closed && !task.delivery_state && !task.stage && !task.pr_url?`<button class="button button-secondary" data-action="finish-report" data-id="${esc(task.id)}">${tr(`Report only · close #${task.issue_number}`,`仅报告 · 关闭 #${task.issue_number}`)}</button>`:''}
       ${approval ? decisionButtons(approval) : ''}</div></section></div>`;
   for (const node of root.querySelectorAll('.run-details')) if (expanded.has(node.dataset.run)) node.open = expanded.get(node.dataset.run);
   const detailScroll = root.querySelector('.detail-scroll');
@@ -1428,7 +1436,7 @@ async function act(action, id = '', element = null) {
       await request(`/api/projects/${encodeURIComponent(id)}`,{method:'PATCH',body:{auto_delivery:true,auto_pipeline:true,rework_limit:2}});
       await loadAll(); return toast(tr('Automatic delivery enabled','已开启自动交付'),'success');
     }
-    if (['retry-delivery','finish-delivery','revise-delivery'].includes(action)) {
+    if (['retry-delivery','finish-delivery','revise-delivery','finish-report'].includes(action)) {
       const note=action==='revise-delivery' ? await revisionNote(state.taskDetail?.title) : '';
       if (note===null) return;
       await request(`/api/tasks/${encodeURIComponent(id)}/${action}`,{method:'POST',body:{note}});
@@ -1596,7 +1604,10 @@ async function decide(id, decision) {
   const note = decision === 'reject' && !isComment ? await revisionNote(approval?.task_title) : '';
   if (note === null) return;
   await request(`/api/approvals/${encodeURIComponent(id)}/decision`, { method: 'POST', body: { decision, note } });
-  toast(decision === 'approve' ? isComment ? '评论已发布到 GitHub' : approval?.delivery_state==='ready'?tr('Accepted · merging on GitHub','已验收，正在合并 PR'):'交付已批准' : isComment?tr('Comment declined','已拒绝发布评论'):'已要求修改', 'success');
+  const result=decision==='accept-report'?tr('Accepted · closing issue','已验收，正在关闭 Issue')
+    : decision==='reject' ? isComment?tr('Comment declined','已拒绝发布评论'):'已要求修改'
+    : isComment?'评论已发布到 GitHub':approval?.delivery_state==='ready'?tr('Accepted · merging on GitHub','已验收，正在合并 PR'):'交付已批准';
+  toast(result,'success');
   if (state.modalTaskId) await loadTaskDetail(state.modalTaskId,false);
   await loadAll();
 }

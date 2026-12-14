@@ -3,6 +3,7 @@
 .delivery-note .icon { flex:none; }
 .delivery-note.blocked { background:var(--red-soft); color:var(--red); }
 .approval-card .approval-context { flex-wrap:wrap; }
+.approval-card .approval-card-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .delivery-option { display:grid; gap:6px; border:1px solid var(--line); border-radius:10px; padding:12px; }
 .delivery-option:has(input:checked) { background:var(--blue-soft); }
 .delivery-option strong { color:var(--text); }

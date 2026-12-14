@@ -16,7 +16,7 @@ import { adapterTimeoutMs, stopRun } from './adapters.mjs';
 import { askHub, askSettings, saveAskSettings, stopQuestions } from './ask.mjs';
 import { codexModels, codeBuddyModels } from './models.mjs';
 import { githubDefaults, newGitHubProject } from './new-project.mjs';
-import { retryDelivery, finishAccepted, reviseBlockedDelivery } from './delivery.mjs';
+import { retryDelivery, finishAccepted, finishReport, reviseBlockedDelivery } from './delivery.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(root, '../public');
@@ -372,8 +372,9 @@ async function api(req, res, url) {
     if (method === 'POST' && segments[3] === 'review') return sendJson(res, 202, startReview(id, body.agent_id));
     if (method === 'POST' && segments[3] === 'messages') return sendJson(res, 201, addMessage(id, body));
     if (method === 'POST' && segments[3] === 'publish') return sendJson(res, 201, requestGitHubComment(id));
-    if (method === 'POST' && ['retry-delivery','finish-delivery','revise-delivery'].includes(segments[3])) {
+    if (method === 'POST' && ['retry-delivery','finish-delivery','revise-delivery','finish-report'].includes(segments[3])) {
       if (segments[3] === 'retry-delivery') retryDelivery(id);
+      else if (segments[3] === 'finish-report') await finishReport(id);
       else if (segments[3] === 'revise-delivery') await reviseBlockedDelivery(id,body.note);
       else await finishAccepted(id);
       broadcast('task.updated',{taskId:id});

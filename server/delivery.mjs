@@ -1,5 +1,5 @@
 import { db, newId, nowIso, recordEvent } from './db.mjs';
-import { assertGitIdle, baseBranch, githubName, publishReviewed } from './git.mjs';
+import { assertGitIdle, baseBranch, githubName, gitStatus, publishReviewed } from './git.mjs';
 import { gh, git } from './git-tools.mjs';
 import { teamPipeline } from './pipeline.mjs';
 
@@ -77,11 +77,52 @@ function checkResult(pr) {
   return { failed, waiting:pending.length > 0 || pr.mergeStateStatus === 'UNKNOWN' };
 }
 
+async function closeIssue(task, repo, command) {
+  const args = [String(task.issue_number),'--repo',repo];
+  const closed = async () => JSON.parse(await command(['issue','view',...args,'--json','state'])).state === 'CLOSED';
+  if (!await closed()) {
+    await command(['issue','close',...args,'--reason','completed']);
+    if (!await closed()) throw new Error('GitHub did not confirm issue closure. Retry delivery.');
+  }
+  db.prepare('UPDATE tasks SET issue_closed=1 WHERE issue_url=? COLLATE NOCASE').run(task.issue_url);
+  recordEvent(task.id,'github_issue_closed','Agent Hub',`Closed ${repo}#${task.issue_number}.`);
+}
+
+export async function checkReport(task) {
+  assertGitIdle(task.id);
+  const project = db.prepare('SELECT * FROM projects WHERE id=?').get(task.project_id);
+  if (!project?.github_repo || task.source !== 'github' || task.pr_url || task.stage || task.issue_closed) throw new Error('Choose an open report-only issue without a PR.');
+  validateIssue(task,project.github_repo);
+  const status = await gitStatus('tasks',task.id);
+  if (status.remote.toLowerCase() !== project.github_repo.toLowerCase() || !status.comparisonAvailable || status.files.length || status.committed.length ||
+      (task.base_sha && task.base_sha !== status.head)) throw new Error('Report-only closure requires a clean task branch without unpublished changes.');
+  assertGitIdle(task.id);
+  return status.head;
+}
+
+export async function finishReport(id) {
+  const task = db.prepare(`SELECT * FROM tasks WHERE id=? AND status='completed' AND delivery_state=''
+    AND EXISTS (SELECT 1 FROM approvals WHERE task_id=tasks.id AND status='approved' AND kind IN ('review','acceptance'))`).get(id);
+  if (!task) throw new Error('An accepted report is required.');
+  const head = await checkReport(task);
+  const result = db.prepare(`UPDATE tasks SET status='delivering',delivery_state='report',delivery_head=?,updated_at=?
+    WHERE id=? AND status='completed' AND delivery_state='' AND pr_url='' AND issue_closed=0`).run(head,nowIso(),id);
+  if (!result.changes) throw new Error('The task changed. Refresh and try again.');
+  recordEvent(id,'delivery_requested','Human Owner',`Close accepted report #${task.issue_number}.`);
+}
+
 async function advance(task, project, github) {
   const repo = project.github_repo;
   validateIssue(task,repo);
   const base = baseBranch(project);
   const command = args => github.command(project.path,args);
+  if (task.delivery_state === 'report') {
+    if (!task.issue_closed) {
+      if (await checkReport(task) !== task.delivery_head) throw new Error('Task branch changed since acceptance.');
+      await closeIssue(task,repo,command);
+    }
+    return update(task,'reported','completed');
+  }
   if (task.delivery_state === 'publish') {
     const { head } = await publishReviewed(task.id,github);
     update(task,'checks','delivering',head);
@@ -132,16 +173,7 @@ async function advance(task, project, github) {
     recordEvent(task.id,'github_merged','Agent Hub',`Merged ${task.pr_url} · ${task.delivery_head.slice(0,8)}`);
     update(task,'close');
   }
-  if (task.issue_number) {
-    const args = [String(task.issue_number),'--repo',repo];
-    const closed = async () => JSON.parse(await command(['issue','view',...args,'--json','state'])).state === 'CLOSED';
-    if (!await closed()) {
-      await command(['issue','close',...args,'--reason','completed']);
-      if (!await closed()) throw new Error('GitHub did not confirm issue closure. Retry delivery.');
-    }
-    db.prepare('UPDATE tasks SET issue_closed=1 WHERE issue_url=? COLLATE NOCASE').run(task.issue_url);
-    recordEvent(task.id,'github_issue_closed','Agent Hub',`Closed ${repo}#${task.issue_number}.`);
-  }
+  if (task.issue_number) await closeIssue(task,repo,command);
   update(task,'done','completed');
 }
 
