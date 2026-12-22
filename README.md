@@ -24,7 +24,7 @@ npm start
 
 打开 <http://127.0.0.1:4317>。开发时可用 `npm run dev` 热重启服务，运行 `npm test` 验证团队隔离、持久化状态和多 Agent Worktree 交接。
 
-数据默认保存在 `%LOCALAPPDATA%\AgentHub\data`，包括 SQLite 数据库和任务 Worktree。更改位置可设置 `AGENT_HUB_DATA_DIR`。并行数默认 2；运行超时默认 30 分钟；可分别用 `AGENT_HUB_MAX_PARALLEL` 和 `AGENT_HUB_RUN_TIMEOUT_MS` 调整。
+数据默认保存在 `%LOCALAPPDATA%\AgentHub\data`，包括 SQLite 数据库和任务 Worktree。更改位置可设置 `AGENT_HUB_DATA_DIR`。并行数默认 4；运行超时默认 30 分钟；可分别用 `AGENT_HUB_MAX_PARALLEL` 和 `AGENT_HUB_RUN_TIMEOUT_MS` 调整。
 
 ## 第一次使用
 
@@ -37,6 +37,17 @@ npm start
 开启「同步 Issue」后，每 60 秒同步开放的 Issue 和评论。自动交付项目可开启「自动处理我新建的 Issue」，仅自动派遣当前 GitHub 登录账号提交的新 Issue，其他人的 Issue 会保留为草稿。同一仓库连接到多个项目时，只由一个项目自动派遣。直接在 Agent Hub 填写需求也可启动流程，无需先创建 Issue。
 
 在项目设置中启用 **Plan, implement and review automatically**，新入队的 GitHub Issue 将依次交给 Main Orchestrator、可写的 Worker 或 Developer、可选的 QA 和独立 Reviewer。如果只有 QA，则由 QA 负责终审。每个阶段使用同一隔离工作区。此流程用于文件变更任务，Worker 需要留下未提交的变更。在新建任务时也可以选择 **Team workflow** 或单个成员，关闭立即派遣即可保存草稿。
+
+### 并行团队流程
+
+新建任务时选择 **并行团队流程**，适合开发游戏、应用等可以按模块拆开的工作。需要 Git 2.38+。
+
+1. Main Orchestrator 先写共享约定（目录、接口、数据结构），再把任务拆成若干批次。批次按顺序执行，同一批次内的部分同时开发。
+2. 每个部分是一条子任务，使用独立 Worktree。系统会拒绝同一批次内路径重叠的拆分，并让主控重拆一次。
+3. 一个批次完成后自动合并，下一批次从合并结果开始。两个成员改了同一处时，保留路径所有者的版本，另一处改动交给集成成员处理。
+4. 全部合并后，由集成成员接通各部分，再进入 QA 和审核。退回返工由集成成员处理。
+
+所有启用 CLI、有写权限的 Worker 和 Developer 都会参与。角色为 **Worker** 的成员优先担任集成，其余成员设为 **Developer**。某个部分失败后会换另一位成员接手一次，仍失败时在该子任务上重试，或取消它以跳过。
 
 开启 **Automatic delivery** 后，团队审核明确通过才会提交、推送和创建 PR。GitHub 检查未结束时自动等待。QA、Reviewer 或验收前的 GitHub 检查要求修改时，系统会自动返工，默认最多两次，可改为一次或关闭。到达上限后可补充反馈并重新派遣。人工退回会重置本轮额度，保留原分支，修改后重新检查并更新原 PR。
 
@@ -92,7 +103,7 @@ Agent Hub 启动时检测 CLI、登录状态和桌面端；不会读取或复制
 | Codex CLI | `codex exec --json --sandbox ... -` | 通过 CLI 登录后运行 |
 | Gemini CLI | Headless stream-json | 自动运行需配置 Gemini API、Google Code Assist、Vertex AI 或 OAuth 认证 |
 | Gemini Web | 需要手动转发 | 在任务详情复制说明，打开 Gemini Web，手动粘贴并保存回复。不会自动发送任务或启动 CLI |
-| Grok Build CLI | `grok --single ... --output-format stream-json` | 从 `%USERPROFILE%\.grok\bin` 自动发现并加入团队 |
+| Grok Build CLI | `grok --prompt-file ... --output-format streaming-messages-json` | 从 `%USERPROFILE%\.grok\bin` 自动发现并加入团队 |
 | Cursor | Cursor Agent CLI / 桌面端 | CLI 尚未安装时可直接打开 Worktree |
 | Qoder、ZCode | 桌面端 Worktree 接力 | 自动加入团队，任务详情可直接启动应用并打开隔离目录 |
 | OpenCode | `opencode run --format json` | 以任务 Worktree 为工作目录，从标准输入接收多行任务。自动检测 `opencode models`，支持模型补全与 Dispatcher 路由 |
