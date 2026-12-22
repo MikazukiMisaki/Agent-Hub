@@ -49,7 +49,7 @@ stateDiagram-v2
   queued --> cancelled
 ```
 
-关键规则由程序执行：SQLite 唯一索引处理 GitHub Issue 去重；同一个任务只能被队列一次锁定；Worker/Reviewer 运行由进程生命周期决定状态；默认最多并行 2 个任务、最多自动尝试 2 次、一次最多 30 分钟；团队成员可被限制为仓库只读；同一任务显式交接最多 6 次并检查最近运行 Agent 以阻止 A↔B 循环。LLM 输出不会直接改变队列状态或执行 GitHub 写入。
+关键规则由程序执行：SQLite 唯一索引处理 GitHub Issue 去重；同一个任务只能被队列一次锁定；Worker/Reviewer 运行由进程生命周期决定状态；默认最多并行 4 个任务；限流、网络错误或审核结论不清时自动重试，每阶段最多运行 2 次；一次最多 30 分钟；团队成员可被限制为仓库只读；同一任务显式交接最多 6 次并检查最近运行 Agent 以阻止 A↔B 循环。LLM 输出不会直接改变队列状态或执行 GitHub 写入。
 
 服务重启后，数据库中 `running` 的任务恢复为 `queued`，Worktree 与日志保留；Agent CLI 会以持久化任务描述和协作消息重新运行。
 
@@ -99,7 +99,7 @@ sequenceDiagram
 
 ## 后续里程碑
 
-- 用结构化计划审批和子任务依赖做 Main Orchestrator 自动拆解；Worker 并行完成后再汇总给 Reviewer。
+- 为并行团队流程的拆分计划增加人工审批。
 - 扩展 CLI 模型发现和用量统计。
 - 评估 ACP 双向进程控制。
 - 增加 PR 评论和 Review 事件同步与 GitHub Webhook。

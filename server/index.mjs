@@ -363,7 +363,7 @@ async function api(req, res, url) {
       const task = getTask(id);
       return task ? sendJson(res, 200, task) : sendJson(res, 404, { error: '找不到任务' });
     }
-    if (method === 'POST' && segments[3] === 'run') return sendJson(res, 202, queueTask(id, body.pipeline === true));
+    if (method === 'POST' && segments[3] === 'run') return sendJson(res, 202, queueTask(id, body.pipeline === true || body.parallel === true, body.parallel === true));
     if (method === 'POST' && segments[3] === 'pause') return sendJson(res, 200, pauseTask(id));
     if (method === 'POST' && segments[3] === 'resume') return sendJson(res, 202, resumeTask(id));
     if (method === 'POST' && segments[3] === 'cancel') return sendJson(res, 200, cancelTask(id));

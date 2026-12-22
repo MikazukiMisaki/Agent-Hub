@@ -80,7 +80,8 @@ test('OpenCode and CodeBuddy CLI adapters preserve prompts, models, and permissi
   const codeBuddyReview = commandSpec({ provider: 'workbuddy', command: 'codebuddy', model: '' }, prompt, worktree, true, false);
   assert.deepEqual(codeBuddyReview.args, ['-p', '--output-format', 'stream-json', '--tools', 'Read,Glob,Grep', '--permission-mode', 'plan']);
   const grok = commandSpec({ provider: 'grok' }, prompt, worktree, true, false);
-  for (const spec of [openCode, readOnly, codeBuddy, codeBuddyReview, grok]) assert.equal(spec.stdin, `${prompt}\n`);
+  for (const spec of [openCode, readOnly, codeBuddy, codeBuddyReview]) assert.equal(spec.stdin, `${prompt}\n`);
+  assert.equal(grok.promptFile, prompt);
 });
 
 test('OpenCode and CodeBuddy CLI discovery enables the configured team Agents', () => {
@@ -268,8 +269,8 @@ test('team workflow passes context and a real diff, blocks empty edits, and send
   const script = path.join(tempRoot, 'test-provider.cjs');
   writeFileSync(script, `
     const fs = require('node:fs');
-    const prompt = fs.readFileSync(0, 'utf8');
     const args = process.argv.slice(2);
+    const prompt = fs.readFileSync(args.includes('--prompt-file') ? args[args.indexOf('--prompt-file') + 1] : 0, 'utf8');
     const model = args[args.indexOf('--model') + 1];
     if (!prompt.includes('Check the last line.')) throw Error('Lost multiline issue');
     if (prompt.includes('Please revise.') && !prompt.includes('1. Please revise.')) throw Error('No updated acceptance criteria');
@@ -359,7 +360,7 @@ test('orchestrator, worker, and reviewer complete a persisted worktree handoff',
   mkdirSync(cliDir, { recursive: true });
   const makeFakeCli = (name, output) => {
     const file = path.join(cliDir, process.platform === 'win32' ? `${name}.cmd` : name);
-    const contents = process.platform === 'win32' ? `@echo off\r\necho ${output}\r\nexit /b 0\r\n` : `#!/bin/sh\nprintf '%s\\n' '${output}'\n`;
+    const contents = process.platform === 'win32' ? `@echo off\r\necho ${output}\r\nexit /b 0\r\n` : `#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${output}'\n`;
     writeFileSync(file, contents);
     if (process.platform !== 'win32') chmodSync(file, 0o755);
     return file;

@@ -144,6 +144,11 @@ for (const [table, column, definition] of [
   ['tasks', 'delivery_attempts', 'INTEGER NOT NULL DEFAULT 0'],
   ['tasks', 'retry_at', "TEXT NOT NULL DEFAULT ''"],
   ['tasks', 'issue_closed', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'parallel', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'parent_id', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'wave', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'part_files', "TEXT NOT NULL DEFAULT '[]'"],
+  ['tasks', 'parts_head', "TEXT NOT NULL DEFAULT ''"],
   ['team_members', 'model_override', "TEXT NOT NULL DEFAULT ''"],
   ['agents', 'managed', 'INTEGER NOT NULL DEFAULT 0'],
 ]) {
@@ -194,7 +199,8 @@ if (!db.prepare('PRAGMA table_info(runs)').all().some((column) => column.name ==
 }
 db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_events_task_created ON events(task_id, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_approvals_task_status ON approvals(task_id, status);`);
+  CREATE INDEX IF NOT EXISTS idx_approvals_task_status ON approvals(task_id, status);
+  CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id, wave);`);
 
 // Older runs lacked a stage. Read the matching dispatch and handoff events without rewriting history.
 const started = db.prepare(`SELECT type FROM events WHERE task_id=? AND actor=? AND created_at BETWEEN ? AND ?

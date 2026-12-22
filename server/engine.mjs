@@ -3,11 +3,12 @@ import path from 'node:path';
 import { db, dataDir, newId, nowIso, publicTask, recordEvent, runStage } from './db.mjs';
 import { runAgent, recoverInterruptedRuns, stopRun, getRunningRun } from './adapters.mjs';
 import { runCommand, slug } from './util.mjs';
-import { reworkLimit, teamPipeline } from './pipeline.mjs';
+import { holdsStage, reworkLimit, teamPipeline } from './pipeline.mjs';
+import { pumpParts } from './parallel.mjs';
 import { assertGitIdle } from './git.mjs';
 import { checkReport, fetchBase, pumpDeliveries, rework, validateDelivery } from './delivery.mjs';
 
-const MAX_PARALLEL = Math.max(1, Number(process.env.AGENT_HUB_MAX_PARALLEL || 2));
+const MAX_PARALLEL = Math.max(1, Number(process.env.AGENT_HUB_MAX_PARALLEL || 4));
 const activeTasks = new Set();
 let emit = () => {};
 let queueTimer;
@@ -24,6 +25,7 @@ const transitions = {
   changes_requested: new Set(['queued', 'cancelled']),
   completed: new Set(),
   cancelled: new Set(),
+  waiting_parts: new Set(['cancelled']),
 };
 
 function setStatus(taskId, next, actor = 'Human Owner', detail = '') {
@@ -39,7 +41,7 @@ export function initializeEngine(broadcast) {
   emit = broadcast;
   recoverInterruptedRuns();
   if (queueTimer) clearInterval(queueTimer);
-  queueTimer = setInterval(() => { pumpDeliveries(emit); void pumpQueue(); }, 1200);
+  queueTimer = setInterval(() => { pumpDeliveries(emit); void pumpParts(emit); void pumpQueue(); }, 1200);
   queueTimer.unref?.();
   if (githubTimer) clearInterval(githubTimer);
   githubTimer = setInterval(() => void pollGitHub(), 60_000);
@@ -64,8 +66,8 @@ async function pumpQueue() {
   if (activeTasks.size >= MAX_PARALLEL) return;
   const candidates = db.prepare(`SELECT t.id,t.agent_id,t.max_attempts,t.attempts
     FROM tasks t JOIN agents a ON a.id=t.agent_id
-    WHERE t.status='queued' AND a.enabled=1 AND a.mode='cli'
-    ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at ASC`).all();
+    WHERE t.status='queued' AND t.retry_at<=? AND a.enabled=1 AND a.mode='cli'
+    ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at ASC`).all(nowIso());
   for (const task of candidates) {
     if (activeTasks.size >= MAX_PARALLEL) break;
     if (activeTasks.has(task.id)) continue;
@@ -82,14 +84,22 @@ async function pumpQueue() {
   }
 }
 
-async function ensureWorktree(taskId) {
+// Git takes repository locks while adding a worktree, so parallel parts take turns.
+let worktreeTurn = Promise.resolve();
+function ensureWorktree(taskId) {
+  const turn = worktreeTurn.then(() => addWorktree(taskId));
+  worktreeTurn = turn.catch(() => {});
+  return turn;
+}
+
+async function addWorktree(taskId) {
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(task.project_id);
   if (task.worktree && existsSync(task.worktree)) return task;
   const directory = path.join(dataDir, 'worktrees', task.id);
   const branch = `agent-hub/${task.id.slice(0, 8)}-${slug(task.title)}`;
   mkdirSync(path.dirname(directory), { recursive: true });
-  const base = project.auto_delivery && task.stage ? await fetchBase(project) : project.base_ref;
+  const base = task.parent_id ? task.base_sha : project.auto_delivery && task.stage ? await fetchBase(project) : project.base_ref;
   await runCommand('git', ['worktree', 'add', '-b', branch, directory, base], { cwd: project.path, timeout: 60_000 });
   const sha = (await runCommand('git',['rev-parse','HEAD'],{cwd:directory})).stdout;
   db.prepare('UPDATE tasks SET worktree=?,branch=?,base_sha=?,updated_at=? WHERE id=?').run(directory, branch,sha, nowIso(), taskId);
@@ -113,7 +123,7 @@ async function prepareAndRun(taskId, agentId, review = false) {
     await ensureWorktree(taskId);
     const current = db.prepare('SELECT t.status,t.agent_id,t.stage,p.team_id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?').get(taskId);
     if (current?.status !== 'queued' || current.agent_id !== agentId) return;
-    if (current.stage && teamPipeline(current.team_id)[current.stage]?.id !== agentId) {
+    if (current.stage && !holdsStage(teamPipeline(current.team_id), current.stage, agentId)) {
       throw new Error('Team roles changed. Check the workflow and reassign this task.');
     }
     await runAgent({ taskId, agentId, review: review || ['qa', 'review'].includes(current.stage), emit });
@@ -170,7 +180,7 @@ export function updateProject(projectId, input) {
   if (next.auto_pipeline) teamPipeline(next.team_id);
   validateDelivery(next);
   if (['base_ref','github_repo','auto_delivery','team_id'].some(key=>next[key]!==current[key]) &&
-      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done','reported') OR (stage<>'' AND status IN ('running','queued')))` ).get(projectId)) {
+      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done','reported') OR (stage<>'' AND status IN ('running','queued','waiting_parts')))` ).get(projectId)) {
     throw new Error('Finish active workflows before changing the delivery target or team.');
   }
   db.prepare('UPDATE projects SET name=?,github_repo=?,base_ref=?,auto_sync=?,auto_dispatch=?,auto_pipeline=?,rework_limit=?,team_id=?,auto_delivery=?,updated_at=? WHERE id=?')
@@ -182,7 +192,7 @@ export function updateProject(projectId, input) {
 export function createTask(input) {
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(input.project_id);
   if (!project) throw new Error('请先选择一个项目');
-  const pipeline = input.pipeline === true || (input.pipeline == null && !input.agent_id && project.auto_delivery);
+  const pipeline = input.pipeline === true || input.parallel === true || (input.pipeline == null && !input.agent_id && project.auto_delivery);
   if (pipeline && !project.auto_pipeline) throw new Error('Enable the team workflow in project settings first.');
   const agentId = pipeline ? teamPipeline(project.team_id).plan.id : input.agent_id;
   const agent = agentId ? db.prepare('SELECT * FROM agents WHERE id=?').get(agentId) : null;
@@ -194,9 +204,9 @@ export function createTask(input) {
   const now = nowIso();
   if (!input.title?.trim()) throw new Error('Enter a task title.');
   const status = (input.status === 'queued' || (!input.status && pipeline && project.auto_delivery)) && agent?.enabled && agent.mode === 'cli' ? 'queued' : 'draft';
-  db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, input.title.trim(), input.description?.trim() || '', status,
-      input.priority || 'normal', 'local', id, agent?.id || null, `${project.id}:${id}`, now, now, pipeline ? 'plan' : '');
+  db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage,parallel)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, input.title.trim(), input.description?.trim() || '', status,
+      input.priority || 'normal', 'local', id, agent?.id || null, `${project.id}:${id}`, now, now, pipeline ? 'plan' : '', Number(input.parallel === true));
   recordEvent(id, 'task_created', 'Human Owner', `已创建任务：${input.title.trim()}`);
   if (status === 'queued') {
     setStatus(id, 'queued', 'Human Owner', '人工确认后派遣。');
@@ -206,16 +216,17 @@ export function createTask(input) {
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(id));
 }
 
-export function queueTask(taskId, startPipeline = false) {
+export function queueTask(taskId, startPipeline = false, parallel = false) {
   assertGitIdle(taskId);
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task) throw new Error('找不到任务');
   if (task.delivery_state) throw new Error('Use the delivery actions for this task.');
   if (startPipeline) {
+    if (task.parent_id) throw new Error('This task is one part of a parallel workflow.');
     if (!['draft', 'failed', 'changes_requested'].includes(task.status)) throw new Error('This task cannot start a team workflow now.');
     const project = db.prepare('SELECT team_id FROM projects WHERE id=?').get(task.project_id);
     task.agent_id = teamPipeline(project.team_id).plan.id;
-    db.prepare("UPDATE tasks SET stage='plan',agent_id=? WHERE id=?").run(task.agent_id, taskId);
+    db.prepare("UPDATE tasks SET stage='plan',agent_id=?,parallel=? WHERE id=?").run(task.agent_id, Number(parallel), taskId);
   }
   if (!task.agent_id) throw new Error('请先选择一个 Agent');
   const agent = db.prepare('SELECT * FROM agents WHERE id=?').get(task.agent_id);
@@ -224,7 +235,7 @@ export function queueTask(taskId, startPipeline = false) {
   if (task.status === 'queued') return publicTask(task);
   setStatus(taskId, 'queued', 'Human Owner', `派遣给 ${agent.name}`);
   // Each explicit dispatch starts a fresh retry budget. Prior runs remain in the audit log.
-  db.prepare('UPDATE tasks SET attempts=0 WHERE id=?').run(taskId);
+  db.prepare("UPDATE tasks SET attempts=0,retry_at='' WHERE id=?").run(taskId);
   db.prepare("UPDATE approvals SET status='superseded',decided_at=? WHERE task_id=? AND status='pending' AND kind IN ('acceptance','review')")
     .run(nowIso(), taskId);
   void pumpQueue();
@@ -243,7 +254,7 @@ export function resumeTask(taskId) {
   assertGitIdle(taskId);
   if (db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId)?.status !== 'paused') throw new Error('只能恢复已暂停的任务');
   setStatus(taskId, 'queued', 'Human Owner', '人工恢复任务。');
-  db.prepare('UPDATE tasks SET attempts=0 WHERE id=?').run(taskId);
+  db.prepare("UPDATE tasks SET attempts=0,retry_at='' WHERE id=?").run(taskId);
   void pumpQueue();
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
 }
@@ -255,6 +266,7 @@ export function cancelTask(taskId) {
   if (task.delivery_state) throw new Error('Use the delivery actions for this task.');
   if (task.status === 'running') stopRun(taskId, 'Cancelled: Human Owner 已取消任务');
   setStatus(taskId, 'cancelled', 'Human Owner', '人工取消任务。Worktree 会保留以便检查。');
+  for (const part of db.prepare("SELECT id FROM tasks WHERE parent_id=? AND status NOT IN ('completed','cancelled')").all(taskId)) cancelTask(part.id);
   db.prepare("UPDATE approvals SET status='superseded',decided_at=? WHERE task_id=? AND status='pending'").run(nowIso(), taskId);
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
 }
@@ -267,7 +279,7 @@ export function reassignTask(taskId, agentId) {
   if (task.status === 'running') throw new Error('请先暂停正在运行的任务，再重新分配。');
   const project = db.prepare('SELECT team_id FROM projects WHERE id=?').get(task.project_id);
   if (project?.team_id && !db.prepare('SELECT 1 AS ok FROM team_members WHERE team_id=? AND agent_id=?').get(project.team_id, agent.id)) throw new Error('此 Agent 不属于项目团队。');
-  db.prepare("UPDATE tasks SET agent_id=?,stage='',status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
+  db.prepare("UPDATE tasks SET agent_id=?,stage=CASE WHEN parent_id<>'' THEN stage ELSE '' END,status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
   recordEvent(taskId, 'task_reassigned', 'Human Owner', `重新分配给 ${agent.name}`);
   emit('task.updated', { taskId });
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
@@ -281,13 +293,14 @@ export function handoffTask(taskId, input) {
   if (task.status === 'running') throw new Error('先暂停当前运行，再请求协助。');
   const project = db.prepare('SELECT team_id FROM projects WHERE id=?').get(task.project_id);
   if (project?.team_id && !db.prepare('SELECT 1 AS ok FROM team_members WHERE team_id=? AND agent_id=?').get(project.team_id, agent.id)) throw new Error('目标 Agent 不属于项目团队。');
-  const handoffCount = db.prepare("SELECT COUNT(*) AS count FROM events WHERE task_id=? AND type='handoff'").get(taskId).count;
+  // Workflow steps also record handoffs. Only manual ones count here, the workflow has its own revision limit.
+  const handoffCount = db.prepare("SELECT COUNT(*) AS count FROM events WHERE task_id=? AND type='handoff' AND detail LIKE '交接给 %'").get(taskId).count;
   if (handoffCount >= 6) throw new Error('此任务已达到 6 次交接上限，请 Human Owner 检查循环派单。');
   const recent = db.prepare('SELECT agent_id FROM runs WHERE task_id=? ORDER BY started_at DESC LIMIT 2').all(taskId).map((run) => run.agent_id);
   if (recent.length >= 2 && recent[0] === agent.id && recent[1] === task.agent_id) throw new Error('检测到 Agent 间循环交接，请由 Human Owner 重新指定成员。');
   db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
     .run(newId(), taskId, input.sender || 'Human Owner', agent.name, input.message?.trim() || '请接手并检查当前 Worktree 的进度。', nowIso());
-  db.prepare("UPDATE tasks SET agent_id=?,stage='',status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
+  db.prepare("UPDATE tasks SET agent_id=?,stage=CASE WHEN parent_id<>'' THEN stage ELSE '' END,status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
   recordEvent(taskId, 'handoff', input.sender || 'Human Owner', `交接给 ${agent.name}：${input.message || '请求协助'}`);
   emit('task.updated', { taskId });
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
@@ -343,7 +356,8 @@ export function listTasks() {
     a.name AS agent_name, a.provider AS agent_provider, COALESCE(member.role,a.role) AS agent_role,
     r.id AS run_id,r.started_at AS run_started_at,COALESCE(r.model,NULLIF(member.model_override,''),a.model) AS active_model,
     COALESCE(NULLIF(r.stage,''),t.stage) AS active_stage,
-    (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id=t.id AND ap.status='pending') AS pending_approvals
+    (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id=t.id AND ap.status='pending') AS pending_approvals,
+    (SELECT COUNT(*) FROM tasks part WHERE part.parent_id=t.id AND part.wave=t.wave AND part.status='failed' AND part.rework_count>0 AND t.status='waiting_parts') AS failed_parts
     FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN teams tm ON tm.id=p.team_id LEFT JOIN agents a ON a.id=t.agent_id
     LEFT JOIN team_members member ON member.team_id=p.team_id AND member.agent_id=a.id
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id AND status='running' AND t.status='running' ORDER BY started_at DESC LIMIT 1)
@@ -488,7 +502,8 @@ export function getOverview() {
   const approvals = db.prepare("SELECT COUNT(*) AS count FROM approvals WHERE status='pending'").get().count;
   const recent = db.prepare('SELECT * FROM events ORDER BY created_at DESC LIMIT 12').all();
   const projects = db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all();
-  return { counts, running, approvals, recent, projects, active: activeTasks.size, maxParallel: MAX_PARALLEL };
+  // parallel tells the interface that this server supports the parallel workflow.
+  return { parallel: true, counts, running, approvals, recent, projects, active: activeTasks.size, maxParallel: MAX_PARALLEL };
 }
 
 export function listTeams() {
@@ -690,6 +705,7 @@ export function connectDetectedAgents(tools) {
     { provider: 'antigravity', name: 'Antigravity · Orchestrator', role: 'Main Orchestrator', command: tools.agy?.path || 'agy', mode: 'cli', tool: 'agy', ready: () => tools.agy?.available },
     { provider: 'gemini', name: 'Gemini CLI · Worker', role: 'Worker', command: tools.gemini?.path || 'gemini', mode: 'cli', tool: 'gemini', ready: () => tools.gemini?.authenticated },
     { provider: 'codex', name: 'Codex · Builder', role: 'Worker', command: tools.codex?.path || 'codex', mode: 'cli', tool: 'codex', ready: () => tools.codex?.authenticated },
+    { provider: 'claude', name: 'Claude Code · Reviewer', role: 'Reviewer', command: tools.claude?.path || 'claude', mode: 'cli', ready: () => tools.claude?.authenticated },
     { provider: 'opencode', name: 'OpenCode · Dispatcher', role: 'Dispatcher', command: tools.opencode?.path || 'opencode', mode: 'cli', tool: 'opencode', ready: () => tools.opencode?.model_status === 'available' },
     { provider: 'workbuddy', name: 'WorkBuddy · CodeBuddy Worker', role: 'Worker', command: tools.codebuddy?.path || 'codebuddy', mode: 'cli', tool: 'codebuddy', ready: () => tools.codebuddy?.available },
     { provider: 'grok', name: 'Grok Build · Worker', role: 'Worker', command: tools.grok?.path || 'grok', mode: 'cli', ready: () => tools.grok?.available },
@@ -719,14 +735,17 @@ export function connectDetectedAgents(tools) {
       if (manuallyConfigured) continue;
       const autoEnableOpenCode = profile.provider === 'opencode'
         && db.prepare("SELECT value FROM app_settings WHERE key='agent_cli_autodetect_opencode'").get()?.value === existing.id;
+      // Editing an Agent clears managed, so a managed Claude that is off was never turned off by the user.
+      const autoEnable = autoEnableOpenCode || profile.provider === 'claude' && !existing.enabled;
       const cliReady = profile.provider === 'antigravity' ? tools.agy?.available
         : profile.provider === 'cursor' && tools.cursor_cli?.authenticated
           || profile.provider === 'grok' && tools.grok?.available
           || profile.provider === 'gemini' && tools.gemini?.authenticated
           || profile.provider === 'codex' && tools.codex?.authenticated
+          || profile.provider === 'claude' && tools.claude?.authenticated
           || profile.provider === 'opencode' && tools.opencode?.model_status === 'available'
           || profile.provider === 'workbuddy' && tools.codebuddy?.available;
-      if (cliReady && (existing.enabled || autoEnableOpenCode) && (existing.mode !== 'cli' || existing.command !== profile.command || existing.name !== profile.name || autoEnableOpenCode)) {
+      if (cliReady && (existing.enabled || autoEnable) && (existing.mode !== 'cli' || existing.command !== profile.command || existing.name !== profile.name || autoEnable)) {
         db.prepare("UPDATE agents SET name=?,command=?,mode='cli',enabled=1,updated_at=? WHERE id=?").run(profile.name, profile.command, nowIso(), existing.id);
         if (autoEnableOpenCode) db.prepare("DELETE FROM app_settings WHERE key='agent_cli_autodetect_opencode'").run();
         recordEvent(null, 'agent_connected', 'Agent Hub', `已检测到 ${profile.provider} CLI，并启用官方自动运行适配器。`);
