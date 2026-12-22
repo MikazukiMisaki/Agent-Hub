@@ -428,6 +428,11 @@ function getStatus(status) {
   return labels[status] || [status || '未知', 'muted'];
 }
 
+// failed_parts counts failed parts that no other worker will retry. Older servers do not send it.
+const isBlocked = (task) => task.status === 'waiting_parts'
+  && (task.failed_parts ?? state.tasks.find(item => item.id === task.id)?.failed_parts) > 0;
+const taskStatus = (task) => isBlocked(task) ? [tr('Parts failed · needs you','有部分失败，等你处理'), 'red'] : getStatus(task.status);
+
 function providerClass(provider) { return `provider-${String(provider || 'custom').replace(/[^a-z0-9]+/gi, '-')}`; }
 
 function runtimeForAgent(agent) {
@@ -626,12 +631,15 @@ const canRetry = (task) => {
 
 function attentionItems() {
   const order = ['failed','delivery_failed','awaiting_approval','changes_requested','awaiting_review'];
-  return state.tasks.filter(task => order.includes(task.status)).sort((a,b) => order.indexOf(a.status) - order.indexOf(b.status));
+  const blocked = state.tasks.filter(isBlocked);
+  const covered = new Set(blocked.map(task => task.id));
+  return [...blocked, ...state.tasks.filter(task => order.includes(task.status) && !(task.status === 'failed' && covered.has(task.parent_id)))
+    .sort((a,b) => order.indexOf(a.status) - order.indexOf(b.status))];
 }
 
 function attentionRow(task) {
-  const [status, tone] = getStatus(task.status);
-  const action = task.status === 'awaiting_approval' ? ['page', tr('Review','去验收')]
+  const [status, tone] = taskStatus(task);
+  const action = isBlocked(task) ? ['task-detail', tr('Handle','去处理')] : task.status === 'awaiting_approval' ? ['page', tr('Review','去验收')]
     : task.status === 'delivery_failed' ? ['retry-delivery', tr('Retry delivery','重试交付')]
       : canRetry(task) ? ['run-task', tr('Retry','重试')] : ['task-detail', tr('Open','查看')];
   return `<div class="attention-row"><button class="attention-main" data-action="task-detail" data-id="${esc(task.id)}"><span class="avatar avatar-small">${brand(task.agent_provider, task.agent_name)}</span>
@@ -654,7 +662,7 @@ function emptyState(glyph, title, text, actionLabel = '', action = '') {
 }
 
 function taskRow(task) {
-  const [status, tone] = getStatus(task.status);
+  const [status, tone] = taskStatus(task);
   return `<button class="task-row" data-action="task-detail" data-id="${esc(task.id)}"><span class="task-priority ${esc(task.priority || 'normal')}"></span><span class="task-main"><strong>${esc(task.title)}</strong><small>${esc(task.project_name)}${task.issue_number ? ` <b>·</b> #${task.issue_number}` : ''}</small></span><span class="task-owner"><span class="avatar avatar-small">${brand(task.agent_provider, task.agent_name)}</span><span>${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</span></span><span class="status-badge ${tone}"><i></i>${status}</span><span class="row-time">${dateLabel(task.updated_at)}</span>${icon('arrow', 'row-chevron')}</button>`;
 }
 
@@ -683,7 +691,7 @@ function agentMini(agent, compact = false) {
   return rows.map(task => {
     const run = task?.status==='running';
     const link = task || last;
-    const status = task ? translateText(getStatus(task.status)[0]) : !agent.enabled ? translateText('已停用') : agent.mode==='manual' ? tr('Manual','手动') : tr('Idle','空闲');
+    const status = task ? translateText(taskStatus(task)[0]) : !agent.enabled ? translateText('已停用') : agent.mode==='manual' ? tr('Manual','手动') : tr('Idle','空闲');
     const where = task ? `${task.project_name} · ${task.issue_number ? `#${task.issue_number} ` : ''}${task.title}`
       : last ? `${tr('Last completed','上次完成')} · ${last.title}` : tr('No active task','暂无执行中任务');
     return `<button class="agent-mini work-row ${run ? 'is-running' : ''}" data-action="${link?'task-detail':'edit-agent'}" data-id="${esc(link?.id || agent.id)}">
@@ -744,21 +752,21 @@ function filterTasks() {
   const term = state.taskSearch.trim().toLowerCase();
   const tasks = state.tasks.filter(task => (!projectId || task.project_id === projectId) && (!term || (/^#\d+$/.test(term)
     ? term === `#${task.issue_number}`
-    : `${task.title} ${task.description || ''} ${task.project_name} ${task.agent_name || ''} ${task.agent_provider || ''} ${translateText(getStatus(task.status)[0])}`.toLowerCase().includes(term))));
+    : `${task.title} ${task.description || ''} ${task.project_name} ${task.agent_name || ''} ${task.agent_provider || ''} ${translateText(taskStatus(task)[0])}`.toLowerCase().includes(term))));
   document.querySelector('.filter-count').textContent = translateText(`${tasks.filter(task => !tasks.some(item => item.id === task.parent_id)).length} 项任务`);
   const board = document.querySelector('.kanban-board');
   const shown = new Set(tasks.map(task => task.id));
   const cards = tasks.filter(task => !shown.has(task.parent_id));
-  const urgency = { failed: 0, delivery_failed: 0, changes_requested: 0 };
+  const rank = (task) => isBlocked(task) || ['failed','delivery_failed','changes_requested'].includes(task.status) ? 0 : 1;
   board.innerHTML = columns.map(([title, statuses]) => {
-      const items = cards.filter((task) => statuses.includes(task.status)).sort((a,b) => (urgency[a.status] ?? 1) - (urgency[b.status] ?? 1));
+      const items = cards.filter((task) => statuses.includes(task.status)).sort((a,b) => rank(a) - rank(b));
       return `<section class="kanban-column"><div class="kanban-heading"><h3>${title}</h3><span>${items.length}</span><i class="column-dot dot-${title === '正在执行' ? 'green' : title.includes('审核') ? 'purple' : title === '已交付' ? 'blue' : 'gray'}"></i></div><div class="kanban-cards">${items.length ? items.map(taskCard).join('') : `<div class="column-empty">暂无任务</div>`}</div></section>`;
     }).join('');
   translateDom(board);
 }
 
 function taskCard(task) {
-  const [label, tone] = getStatus(task.status);
+  const [label, tone] = taskStatus(task);
   const run = task.status === 'running';
   const parts = partsOf(task.id);
   const done = parts.filter(part => part.status === 'completed').length;
@@ -778,6 +786,7 @@ function partsSection(task) {
   if (!parts.length) return '';
   const waves = [...new Set(parts.map(part => part.wave))];
   return `<div class="detail-section-title"><strong>${tr('Parts','子任务')}</strong><span>${parts.filter(part => part.status === 'completed').length} / ${parts.length} ${tr('done','完成')}</span></div>
+    ${isBlocked(task) ? `<div class="delivery-note blocked">${icon('activity')}<span>${tr('Retry or cancel each failed part. The task waits until you do.','请重试或取消失败的子任务，主任务会一直等你处理。')}</span></div>` : ''}
     ${waves.map(wave => `${waves.length > 1 ? `<div class="wave-label">${tr(`Wave ${wave}`,`第 ${wave} 批`)}</div>` : ''}<div class="part-list">${parts.filter(part => part.wave === wave).map(part => {
       const [label, tone] = getStatus(part.status);
       let files = [];
@@ -938,6 +947,7 @@ function activityRow(event) {
     git_pull: tr('Pulled changes','拉取更新'), git_branch: tr('Created branch','创建分支'), git_switch: tr('Switched branch','切换分支'),
     run_failed: '运行失败', dispatch_failed: '派遣失败', run_recovered: '恢复中断任务', run_stopped: '停止运行',
     model_fallback: '切换备用模型', manual_handoff: '人工接力', review_changes_requested: 'Changes requested',
+    parts_blocked: tr('Parts failed','子任务失败，等待处理'),
     agent_removed: 'Agent removed', manual_workspace_prepared: 'Manual worktree ready', review_failed: 'Review failed',
     github_comment_decision: 'Comment decision', github_comment_sync_failed: 'Comment sync failed',
     agent_connected: 'Agent connected', agent_auth_required: 'Agent sign-in required', team_updated: 'Team updated', team_created: 'Team created',
@@ -1122,8 +1132,8 @@ function taskForm() {
   return `<form id="task-form" class="modal-form">${state.projects.length ? `<label>所属项目<select id="task-project-select" name="project_id" required>${projectOptions}</select></label><label>任务标题<input name="title" placeholder="清楚地描述要交付什么" required maxlength="180" /></label><label>任务说明<textarea name="description" rows="5" placeholder="补充背景、验收条件和相关文件…"></textarea></label><div class="form-grid"><label>首位执行 Agent<select id="task-agent-select" name="agent_id" required ${agentOptions ? '' : 'disabled'}>${agentOptions || '<option value="">该团队还没有启用 CLI Agent</option>'}</select></label><label>优先级<select name="priority"><option value="normal">普通</option><option value="high">高</option><option value="urgent">紧急</option></select></label></div><label class="toggle-line dispatch-toggle"><input type="checkbox" name="start_now" checked /><span class="toggle-ui"></span><span>创建后立即放入持久化队列</span></label><div class="modal-footnote">开始执行会在项目中创建独立 Git Worktree。Agent 完成后，任务进入人工验收。</div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">取消</button><button type="submit" class="button button-primary" ${agentOptions ? '' : 'disabled'}>创建并派遣${icon('arrow')}</button></div>` : `${emptyState('folder', '还没有连接项目', '先添加一个 Git 仓库，再创建任务。', '连接项目', 'new-project')}<div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">关闭</button></div>`}</form>`;
 }
 
-// A server without the parallel workflow ignores the flag and returns tasks without this field.
-const parallelReady = () => !state.tasks.length || 'parallel' in state.tasks[0];
+// An older server ignores the parallel flag and would run the single-worker flow, so offer it only when the server reports support.
+const parallelReady = () => Boolean(state.overview?.parallel) || state.tasks.some(task => 'parallel' in task);
 
 function taskAgentOptions(project, members) {
   const enabled = members.filter(member => member.enabled);
@@ -1302,7 +1312,7 @@ function renderTaskModal(taskId) {
   const task = state.taskDetail?.id === taskId ? state.taskDetail : state.tasks.find((item) => item.id === taskId);
   const root = document.querySelector('#modal-root');
   if (!task) { root.innerHTML = ''; state.modalTaskId = null; return; }
-  const [status, tone] = getStatus(task.status);
+  const [status, tone] = taskStatus(task);
   const detail = state.taskDetail?.id === taskId ? state.taskDetail : null;
   const selectedAgent = agentById(task.agent_id);
   const web = selectedAgent?.provider === 'gemini-web';
