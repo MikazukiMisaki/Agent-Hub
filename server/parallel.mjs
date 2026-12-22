@@ -158,7 +158,7 @@ async function advance(parent, emit) {
     emit('task.updated', { taskId: part.id });
     return;
   }
-  const stuck = parts.filter(part => part.status === 'failed' && (part.rework_count || team.workers.length < 2));
+  const stuck = parts.filter(part => part.status === 'failed' && part.rework_count);
   if (stuck.length && !parts.some(part => ['queued', 'running'].includes(part.status))) {
     const detail = `Wave ${parent.wave} is waiting for you. Retry or cancel: ${stuck.map(part => part.title).join(', ')}.`;
     const last = db.prepare("SELECT detail,created_at FROM events WHERE task_id=? AND type='parts_blocked' ORDER BY rowid DESC LIMIT 1").get(parent.id);

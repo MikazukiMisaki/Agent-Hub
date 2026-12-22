@@ -357,7 +357,7 @@ export function listTasks() {
     r.id AS run_id,r.started_at AS run_started_at,COALESCE(r.model,NULLIF(member.model_override,''),a.model) AS active_model,
     COALESCE(NULLIF(r.stage,''),t.stage) AS active_stage,
     (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id=t.id AND ap.status='pending') AS pending_approvals,
-    (SELECT COUNT(*) FROM tasks part WHERE part.parent_id=t.id AND part.wave=t.wave AND part.status='failed' AND t.status='waiting_parts') AS failed_parts
+    (SELECT COUNT(*) FROM tasks part WHERE part.parent_id=t.id AND part.wave=t.wave AND part.status='failed' AND part.rework_count>0 AND t.status='waiting_parts') AS failed_parts
     FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN teams tm ON tm.id=p.team_id LEFT JOIN agents a ON a.id=t.agent_id
     LEFT JOIN team_members member ON member.team_id=p.team_id AND member.agent_id=a.id
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id AND status='running' AND t.status='running' ORDER BY started_at DESC LIMIT 1)
@@ -502,7 +502,8 @@ export function getOverview() {
   const approvals = db.prepare("SELECT COUNT(*) AS count FROM approvals WHERE status='pending'").get().count;
   const recent = db.prepare('SELECT * FROM events ORDER BY created_at DESC LIMIT 12').all();
   const projects = db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all();
-  return { counts, running, approvals, recent, projects, active: activeTasks.size, maxParallel: MAX_PARALLEL };
+  // parallel tells the interface that this server supports the parallel workflow.
+  return { parallel: true, counts, running, approvals, recent, projects, active: activeTasks.size, maxParallel: MAX_PARALLEL };
 }
 
 export function listTeams() {

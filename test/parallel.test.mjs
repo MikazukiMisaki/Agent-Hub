@@ -180,7 +180,14 @@ test('a part that both workers fail is reported to the owner once', async () => 
   assert.match(blocked()[0].detail, /Retry or cancel: Blocked · only/);
   const part = db.prepare('SELECT id FROM tasks WHERE parent_id=?').get(task.id);
   assert.equal(new Set(engine.getTask(part.id).runs.map(run => run.agent_id)).size, 2);
-  assert.equal(engine.listTasks().find(item => item.id === task.id).failed_parts, 1);
+  const failedParts = () => engine.listTasks().find(item => item.id === task.id).failed_parts;
+  assert.equal(failedParts(), 1);
+  // A part that is about to move to another worker does not need the owner. No await here, so the engine cannot step in.
+  db.prepare('UPDATE tasks SET rework_count=0 WHERE id=?').run(part.id);
+  const moving = failedParts();
+  db.prepare('UPDATE tasks SET rework_count=1 WHERE id=?').run(part.id);
+  assert.equal(moving, 0);
+  assert.equal(engine.getOverview().parallel, true);
   engine.cancelTask(task.id);
 });
 
