@@ -133,6 +133,8 @@ test('plans must use separate paths in a wave and may decline to split', () => {
   const parsed = parsePlan(plan([[part('one', './src/a/**'), { ...part('two', 'src\\b'), worker: 'a' }], [part('three', 'src/a')]]), workers);
   assert.deepEqual(parsed.waves[0].map(item => [item.files[0], item.worker.id]), [['src/a', 'a'], ['src/b', 'a']]);
   assert.equal(parsed.contract, 'Notes');
+  const byProvider = parsePlan(plan([[{ ...part('one', 'src'), worker: 'workbuddy' }]]), [workers[0], { id: 'w', name: 'WorkBuddy DeepSeek', provider: 'workbuddy' }]);
+  assert.equal(byProvider.waves[0][0].worker.id, 'w');
   // Real plans put code blocks in other languages before the waves block.
   const contract = 'Layout\n```\nsrc/\n```\n```json\n{"type":"module"}\n```\n```js\nexport const A = 1;\n```\nMore rules';
   const mixed = parsePlan(`${contract}\n${plan([[part('one', 'src')]]).replace('Notes\n', '')}\nDone`, workers);
@@ -159,6 +161,29 @@ test('a transient failure is retried once, a permanent failure is not', async ()
   assert.equal(failed.runs.length, 1);
 });
 
+test('a part that both workers fail is reported to the owner once', async () => {
+  const denied = path.join(root, 'denied.cjs');
+  writeFileSync(denied, `const prompt = require('node:fs').readFileSync(0, 'utf8');
+    if (!prompt.includes('Plan this for several workers')) { console.error('permission required'); process.exit(1); }
+    const waves = [[{ title: 'only', files: ['src'], instructions: 'Build it' }]];
+    console.log(JSON.stringify({ type: 'result', result: 'Contract\\n\`\`\`json\\n' + JSON.stringify({ waves }) + '\\n\`\`\`' }));`);
+  const cli = path.join(root, process.platform === 'win32' ? 'denied.cmd' : 'denied');
+  writeFileSync(cli, process.platform === 'win32' ? `@echo off\r\n"${process.execPath}" "${denied}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${denied}" "$@"\n`);
+  chmodSync(cli, 0o755);
+  const team = makeTeam('Denied', [['lead2', 'claude', 'Main Orchestrator', cli], ['one', 'claude', 'Worker', cli], ['two', 'claude', 'Developer', cli], ['check', 'claude', 'Reviewer', cli]]);
+  const project = await engine.createProject({ name: 'Denied', path: await repository('denied-repo'), team_id: team.id, auto_pipeline: true });
+  const task = engine.createTask({ title: 'Blocked', project_id: project.id, parallel: true, status: 'queued' });
+  const blocked = () => engine.getTask(task.id).events.filter(event => event.type === 'parts_blocked');
+  for (let i = 0; i < 600 && !blocked().length; i++) await delay(50);
+  await delay(4000);
+  assert.equal(blocked().length, 1);
+  assert.match(blocked()[0].detail, /Retry or cancel: Blocked · only/);
+  const part = db.prepare('SELECT id FROM tasks WHERE parent_id=?').get(task.id);
+  assert.equal(new Set(engine.getTask(part.id).runs.map(run => run.agent_id)).size, 2);
+  assert.equal(engine.listTasks().find(item => item.id === task.id).failed_parts, 1);
+  engine.cancelTask(task.id);
+});
+
 test('adapters keep long prompts off the command line and match the Grok CLI', () => {
   const prompt = '审'.repeat(40_000);
   for (const provider of ['claude', 'codex', 'antigravity', 'workbuddy', 'grok']) {
@@ -169,6 +194,10 @@ test('adapters keep long prompts off the command line and match the Grok CLI', (
   const grok = commandSpec({ provider: 'grok', command: '' }, 'x', '.', true, false).args;
   assert.ok(!grok.includes('--single'));
   assert.equal(grok[grok.indexOf('--output-format') + 1], 'streaming-messages-json');
+  assert.ok(!grok.includes('--allow'));
+  const writable = commandSpec({ provider: 'grok', command: '' }, 'x', '.', false, true).args;
+  assert.equal(writable[writable.indexOf('--allow') + 1], 'Edit(./**)');
+  assert.equal(writable[writable.indexOf('--disallowed-tools') + 1], 'run_terminal_command');
 });
 
 test('Codex errors only count when the turn does not complete', () => {

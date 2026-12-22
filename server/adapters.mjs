@@ -35,8 +35,15 @@ function buildPrompt(task, agent, project, messages, review = false, evidence = 
     qa: 'Check each acceptance criterion using the worktree and snapshot. Report evidence concisely. End with a separate line containing exactly VERDICT: PASS or VERDICT: CHANGES_REQUESTED.',
     review: 'Verify the actual files against the task, independently of the worker summary. End your report with a separate line containing exactly VERDICT: PASS or VERDICT: CHANGES_REQUESTED.',
   };
-  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
+  const unattended = !review && ['', 'part', 'implement', 'integrate'].includes(task.stage || '') ? UNATTENDED[agent.provider] || '' : '';
+  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
 }
+
+// Nobody can answer a permission request during a run, and these CLIs end the run when one is refused.
+const UNATTENDED = {
+  antigravity: '\nThis run is unattended. Edit files with your built-in file tools. MCP tools need an approval that nobody can give here, so do not use them.',
+  grok: '\nThis run is unattended and terminal commands are unavailable. Edit files with your file tools and list the checks that someone else should run.',
+};
 
 const PARALLEL_PLAN = `Plan this for several workers who build at the same time, each in a separate copy of the repository. Do not modify files, delegate, or ask for confirmation.
 First write the shared contracts: file layout, module boundaries, names, data shapes, function signatures and acceptance checks. Workers see only this text, so be exact.
@@ -82,8 +89,10 @@ export function commandSpec(agent, prompt, worktree, review, canWrite) {
     case 'cursor':
       return { command: agent.command || 'cursor-agent', args: ['-p', prompt, '--output-format', 'text', ...(model ? ['--model', model] : []), ...(review || !canWrite ? ['--mode=ask'] : ['--force'])], stdin: null };
     case 'grok':
+      // Headless Grok ignores acceptEdits, so allow edits by rule, inside the worktree only. A refused
+      // command ends the whole run, so take the terminal away instead of letting Grok try.
       // Grok does not read a prompt from stdin. runAgent replaces the placeholder with a temporary file.
-      return { command: agent.command || 'grok', args: ['--prompt-file', PROMPT_FILE, '--output-format', 'streaming-messages-json', '--no-memory', '--no-subagents', '--disable-web-search', ...(model ? ['--model', model] : []), ...(review || !canWrite ? ['--permission-mode', 'plan', '--disallowed-tools', 'run_terminal_command'] : ['--permission-mode', 'acceptEdits'])], stdin: null, promptFile: prompt };
+      return { command: agent.command || 'grok', args: ['--prompt-file', PROMPT_FILE, '--output-format', 'streaming-messages-json', '--no-memory', '--no-subagents', '--disable-web-search', ...(model ? ['--model', model] : []), ...(review || !canWrite ? ['--permission-mode', 'plan', '--disallowed-tools', 'run_terminal_command'] : ['--allow', 'Edit(./**)', '--disallowed-tools', 'run_terminal_command'])], stdin: null, promptFile: prompt };
     case 'workbuddy':
       return { command: agent.command || 'codebuddy', args: ['-p', '--output-format', 'stream-json', '--tools', review || !canWrite ? 'Read,Glob,Grep' : 'default', '--permission-mode', review || !canWrite ? 'plan' : 'acceptEdits', ...(model ? ['--model', model] : [])], stdin: `${prompt}\n` };
     case 'custom':

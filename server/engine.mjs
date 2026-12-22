@@ -356,7 +356,8 @@ export function listTasks() {
     a.name AS agent_name, a.provider AS agent_provider, COALESCE(member.role,a.role) AS agent_role,
     r.id AS run_id,r.started_at AS run_started_at,COALESCE(r.model,NULLIF(member.model_override,''),a.model) AS active_model,
     COALESCE(NULLIF(r.stage,''),t.stage) AS active_stage,
-    (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id=t.id AND ap.status='pending') AS pending_approvals
+    (SELECT COUNT(*) FROM approvals ap WHERE ap.task_id=t.id AND ap.status='pending') AS pending_approvals,
+    (SELECT COUNT(*) FROM tasks part WHERE part.parent_id=t.id AND part.wave=t.wave AND part.status='failed' AND t.status='waiting_parts') AS failed_parts
     FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN teams tm ON tm.id=p.team_id LEFT JOIN agents a ON a.id=t.agent_id
     LEFT JOIN team_members member ON member.team_id=p.team_id AND member.agent_id=a.id
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id AND status='running' AND t.status='running' ORDER BY started_at DESC LIMIT 1)

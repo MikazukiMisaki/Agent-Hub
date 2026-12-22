@@ -51,7 +51,10 @@ export function parsePlan(text, workers) {
       const title = String(part?.title || '').trim().slice(0, 120);
       const instructions = String(part?.instructions || '').trim();
       if (!title || !instructions || !Array.isArray(part.files) || !part.files.length) throw unclear('Each part needs a title, files and instructions.');
-      const named = workers.find(worker => worker.name.toLowerCase() === String(part.worker || '').trim().toLowerCase());
+      // A lead may answer with the provider instead of the name. Accept it when only one worker matches.
+      const wanted = String(part.worker || '').trim().toLowerCase();
+      const sameProvider = workers.filter(worker => worker.provider === wanted);
+      const named = workers.find(worker => worker.name.toLowerCase() === wanted) || (sameProvider.length === 1 ? sameProvider[0] : undefined);
       return { title, instructions, files: part.files.map(scope), worker: named || workers[turn++ % workers.length] };
     });
     parts.forEach((part, index) => {
@@ -153,6 +156,17 @@ async function advance(parent, emit) {
     db.prepare("UPDATE tasks SET status='queued',agent_id=?,attempts=0,retry_at='',updated_at=? WHERE id=? AND status='failed'").run(other.id, nowIso(), part.id);
     recordEvent(part.id, 'task_reassigned', 'Agent Hub', `Previous worker failed. Reassigned to ${other.name}.`);
     emit('task.updated', { taskId: part.id });
+    return;
+  }
+  const stuck = parts.filter(part => part.status === 'failed' && (part.rework_count || team.workers.length < 2));
+  if (stuck.length && !parts.some(part => ['queued', 'running'].includes(part.status))) {
+    const detail = `Wave ${parent.wave} is waiting for you. Retry or cancel: ${stuck.map(part => part.title).join(', ')}.`;
+    const last = db.prepare("SELECT detail,created_at FROM events WHERE task_id=? AND type='parts_blocked' ORDER BY rowid DESC LIMIT 1").get(parent.id);
+    // Report each block once, and again only if a part was retried and failed again.
+    if (last?.detail !== detail || stuck.some(part => part.updated_at > last.created_at)) {
+      recordEvent(parent.id, 'parts_blocked', 'Agent Hub', detail);
+      emit('task.updated', { taskId: parent.id });
+    }
     return;
   }
   // A cancelled part is one the owner chose to skip.
