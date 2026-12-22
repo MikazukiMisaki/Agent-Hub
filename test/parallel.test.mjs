@@ -133,6 +133,11 @@ test('plans must use separate paths in a wave and may decline to split', () => {
   const parsed = parsePlan(plan([[part('one', './src/a/**'), { ...part('two', 'src\\b'), worker: 'a' }], [part('three', 'src/a')]]), workers);
   assert.deepEqual(parsed.waves[0].map(item => [item.files[0], item.worker.id]), [['src/a', 'a'], ['src/b', 'a']]);
   assert.equal(parsed.contract, 'Notes');
+  // Real plans put code blocks in other languages before the waves block.
+  const contract = 'Layout\n```\nsrc/\n```\n```json\n{"type":"module"}\n```\n```js\nexport const A = 1;\n```\nMore rules';
+  const mixed = parsePlan(`${contract}\n${plan([[part('one', 'src')]]).replace('Notes\n', '')}\nDone`, workers);
+  assert.equal(mixed.waves[0][0].title, 'one');
+  assert.equal(mixed.contract, `${contract}\nDone`);
 });
 
 test('a transient failure is retried once, a permanent failure is not', async () => {

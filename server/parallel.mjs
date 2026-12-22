@@ -20,9 +20,27 @@ function scope(value) {
 
 const covers = (owner, file) => owner === '' || owner === file || file.startsWith(`${owner}/`);
 
+// Contracts often hold code blocks in other languages, so pair the fences line by line.
+function fencedBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  let open;
+  lines.forEach((line, index) => {
+    const fence = /^\s*(`{3,})\s*([^`]*)$/.exec(line);
+    if (!fence) return;
+    if (!open) open = { start: index, ticks: fence[1].length };
+    else if (fence[1].length >= open.ticks && !fence[2].trim()) {
+      blocks.push({ start: open.start, end: index, body: lines.slice(open.start + 1, index).join('\n') });
+      open = undefined;
+    }
+  });
+  return { lines, blocks };
+}
+
 export function parsePlan(text, workers) {
-  const block = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)].map(match => match[1]).reverse().find(body => /"waves"/.test(body));
-  const plan = parseJson(block || '');
+  const { lines, blocks } = fencedBlocks(text);
+  const planBlocks = blocks.filter(block => block.body.includes('"waves"'));
+  const plan = parseJson(planBlocks.at(-1)?.body || '');
   if (!Array.isArray(plan?.waves)) throw unclear('The plan needs one JSON block with a "waves" list.');
   if (!plan.waves.length) return null;
   if (plan.waves.length > MAX_WAVES || plan.waves.flat().length > MAX_PARTS) throw unclear(`Use at most ${MAX_WAVES} waves and ${MAX_PARTS} parts.`);
@@ -44,7 +62,7 @@ export function parsePlan(text, workers) {
     });
     return parts;
   });
-  return { waves, contract: text.replace(/```(?:json)?\s*\n[\s\S]*?```/gi, block => block.includes('"waves"') ? '' : block).trim() };
+  return { waves, contract: lines.filter((_, index) => !planBlocks.some(block => index >= block.start && index <= block.end)).join('\n').trim() };
 }
 
 export async function planningContext(cwd, workers) {
@@ -62,7 +80,7 @@ export function createParts(task, plan, now) {
   plan.waves.forEach((parts, index) => {
     for (const part of parts) {
       const others = parts.filter(item => item !== part).map(item => `- ${item.title}: ${item.files.join(', ') || 'whole repository'}`).join('\n');
-      const description = `Overall goal: ${task.title}\n${task.description}\n\nShared plan and contracts:\n${plan.contract.slice(0, 8000)}\n\nYour part: ${part.title}\n${part.instructions}\n\nPaths you own:\n${part.files.map(file => `- ${file || 'whole repository'}`).join('\n')}${others ? `\n\nOther workers are building these parts at the same time in separate copies. You cannot see their work, so rely on the contracts and leave their paths alone:\n${others}` : ''}`;
+      const description = `Overall goal: ${task.title}\n${task.description}\n\nShared plan and contracts:\n${plan.contract}\n\nYour part: ${part.title}\n${part.instructions}\n\nPaths you own:\n${part.files.map(file => `- ${file || 'whole repository'}`).join('\n')}${others ? `\n\nOther workers are building these parts at the same time in separate copies. You cannot see their work, so rely on the contracts and leave their paths alone:\n${others}` : ''}`;
       const id = newId();
       insert.run(id, task.project_id, `${task.title} · ${part.title}`, description, index ? 'draft' : 'queued', task.priority, id, part.worker.id,
         `${task.project_id}:${id}`, now, now, task.id, index + 1, JSON.stringify(part.files), task.base_sha);
