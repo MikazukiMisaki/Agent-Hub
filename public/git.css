@@ -4,7 +4,7 @@
 body:has(#git-dialog[open]) { overflow: hidden; }
 #git-dialog .modal-header { align-items: center; padding: 16px 22px; }
 #git-dialog .eyebrow { color: var(--blue); font-size: 11px; letter-spacing: 1.25px; }
-#git-dialog h2 { font: 650 20px 'Segoe UI',sans-serif; }
+#git-dialog h2 { font: 650 20px var(--sans); }
 #git-dialog .button { min-height: 35px; font-size: 13px; }
 #git-dialog .text-button { font-size: 12px; }
 .git-scroll { padding: 16px 22px; overflow-y: auto; min-height: 0; scrollbar-width: thin; overscroll-behavior: contain; }
@@ -41,7 +41,7 @@ body:has(#git-dialog[open]) { overflow: hidden; }
 .git-file + .git-file { border-top: 1px solid var(--line); }
 .git-file.is-active { background: var(--blue-soft); }
 .git-filename { border: none; background: none; padding: 5px 0; min-width: 0; cursor: pointer; flex: 1; text-align: left; flex-wrap: wrap; }
-.git-filename span, .git-filename small { font: 500 12px 'Segoe UI',sans-serif; color: var(--blue); }
+.git-filename span, .git-filename small { font: 500 12px var(--sans); color: var(--blue); }
 .git-filename b { font: 13px Consolas, monospace; overflow-wrap: anywhere; margin: 0 auto 0 0; white-space: pre-wrap; }
 #git-dialog .git-file .button { min-height: 27px; padding: 0 9px; font-size: 12px; }
 .git-diff-tabs { margin: 12px 0 6px; flex-wrap: wrap; gap: 6px; font-size: 13px; }
