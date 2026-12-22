@@ -53,6 +53,7 @@ const roleCopy = {
 };
 
 const iconPaths = {
+  panel: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9.5 4v16"/>',
   branch: '<circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><path d="M6 8v8M18 8c0 7-12 2-12 8"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/>',
   folder: '<path d="M3.5 6.5h6l2 2H20a1.5 1.5 0 0 1 1.5 1.5v7.7a1.8 1.8 0 0 1-1.8 1.8H4.3a1.8 1.8 0 0 1-1.8-1.8V8a1.5 1.5 0 0 1 1-1.5Z"/><path d="M2.8 10.2h18"/>',
@@ -81,6 +82,8 @@ const iconPaths = {
 const englishText = {
   '自动返工次数': 'Automatic revisions', '关闭，等待手动派遣': 'Off · wait for manual dispatch', '最多 1 次': 'Up to 1 revision', '最多 2 次': 'Up to 2 revisions',
   '审核退回后，执行成员在同一工作区修改并重新送审。达到上限后等待你处理。': 'After a QA or review rejection, the worker revises the same worktree and resubmits. At the limit, the task waits for you.',
+  '并行团队流程': 'Parallel team workflow', '运行并行团队流程': 'Run parallel workflow', '分工实施': 'Parallel build', '合并集成': 'Integrate',
+  '主控拆分任务，多个成员同时开发，合并后再审核，最终由你验收。': 'The lead splits the task, workers build at the same time, and the merged result is reviewed before you accept it.',
   '团队流程': 'Team workflow', '规划': 'Plan', '实施': 'Build', '复核': 'Review', '人工验收': 'Approval', '自动返工': 'Auto revisions',
   '保存草稿': 'Save draft', '执行团队流程': 'Start team workflow', '按团队流程执行文件变更，最终由你验收。': 'Run a file change through the team workflow, then review the delivery yourself.',
   '打开任务': 'Open task', '等待中': 'Waiting', '查看审批': 'Review decisions', '只读问答': 'Read-only answers', '快捷查询': 'Quick checks', '关闭问答': 'Close Ask',
@@ -418,11 +421,17 @@ function getStatus(status) {
   const labels = {
     draft: ['草稿', 'muted'], queued: ['排队中', 'blue'], running: ['运行中', 'green'], paused: ['已暂停', 'yellow'],
     awaiting_review: ['待审计', 'purple'], awaiting_approval: ['待审批', 'purple'], changes_requested: ['需修改', 'orange'],
+    waiting_parts: [tr('Workers building','并行开发中'),'green'],
     delivering: [tr('Delivering','交付中'),'blue'], delivery_failed:[tr('Delivery blocked','交付受阻'),'red'],
     failed: ['失败', 'red'], completed: ['已完成', 'green'], cancelled: ['已取消', 'muted'], stopped: ['已停止', 'muted'], interrupted: ['已中断', 'muted'],
   };
   return labels[status] || [status || '未知', 'muted'];
 }
+
+// failed_parts counts failed parts that no other worker will retry. Older servers do not send it.
+const isBlocked = (task) => task.status === 'waiting_parts'
+  && (task.failed_parts ?? state.tasks.find(item => item.id === task.id)?.failed_parts) > 0;
+const taskStatus = (task) => isBlocked(task) ? [tr('Parts failed · needs you','有部分失败，等你处理'), 'red'] : getStatus(task.status);
 
 function providerClass(provider) { return `provider-${String(provider || 'custom').replace(/[^a-z0-9]+/gi, '-')}`; }
 
@@ -442,6 +451,7 @@ const brandFiles = {
 
 function brand(provider, value = '') {
   if (Object.hasOwn(brandFiles, provider)) return `<img class="brand-icon" src="/icons/${brandFiles[provider]}" alt="" />`;
+  if (!value) return '–';
   const letters = String(value).replace(/[·\s].*$/, '').split(/[\s-]+/).filter(Boolean);
   return esc((letters.length > 1 ? letters[0][0] + letters.at(-1)[0] : letters[0]?.slice(0, 2) || 'AH').toUpperCase());
 }
@@ -450,7 +460,9 @@ function toast(message, type = 'info') {
   const root = document.querySelector('#toast-root');
   const node = document.createElement('div');
   node.className = `toast toast-${type}`;
-  node.textContent = translateText(message);
+  const text = document.createElement('span');
+  text.textContent = translateText(message);
+  node.append(text);
   root.append(node);
   setTimeout(() => node.remove(), 3500);
 }
@@ -502,23 +514,20 @@ function renderApp() {
 function renderSidebar() {
   const groups = [...new Set(nav.map((item) => item.group))];
   const pending = (state.overview?.approvals || 0) + state.tasks.filter(t=>t.status==='delivery_failed').length;
-  const project = selectedProject();
+  const compact = document.body.classList.contains('sidebar-compact');
+  const collapseLabel = compact ? tr('Expand navigation','展开导航') : tr('Collapse navigation','收起导航');
   document.querySelector('#sidebar').innerHTML = `
     <div class="brand-lockup">
       <div class="brand-mark">AH<span></span></div>
-      <div><strong>Agent Hub</strong><small>LOCAL CONTROL PLANE</small></div>
-      <button class="icon-button sidebar-collapse" data-action="toggle-sidebar" aria-label="收起导航">${icon('dots')}</button>
+      <div><strong>Agent Hub</strong></div>
+      <button class="icon-button sidebar-collapse" data-action="toggle-sidebar" title="${collapseLabel}" aria-label="${collapseLabel}">${icon('panel')}</button>
     </div>
-    <button class="workspace-picker" data-action="page" data-page="projects">
-      <span class="workspace-icon">${icon('folder')}</span><span class="workspace-copy"><strong>${esc(project?.name || '连接一个项目')}</strong><small>${esc(project?.github_repo || '本机工作区')}</small></span>${icon('dots', 'picker-dots')}
-    </button>
     ${groups.map((group) => `<div class="nav-group"><div class="nav-caption">${group}</div>${nav.filter((item) => item.group === group).map((item) => `
       <button class="nav-item ${state.page === item.id ? 'active' : ''}" data-action="page" data-page="${item.id}" title="${item.label}" aria-label="${item.label}" ${state.page === item.id ? 'aria-current="page"' : ''}>
         ${icon(item.icon)}<span>${item.label}</span>${item.id === 'approvals' && pending ? `<b class="nav-badge">${pending}</b>` : ''}
       </button>`).join('')}</div>`).join('')}
     <div class="sidebar-spacer"></div>
-    <div class="local-status"><span class="status-light"></span><div><strong>Local runtime</strong><small>127.0.0.1 · 数据留在本机</small></div>${icon('dots')}</div>
-    <div class="owner-row"><div class="owner-avatar">H</div><div><strong>Human Owner</strong><small>最终审批人</small></div><button class="icon-button" data-action="page" data-page="settings" aria-label="设置">${icon('settings')}</button></div>`;
+    <div class="local-status" title="127.0.0.1"><span class="status-light"></span><div><strong>本地运行</strong><small>${tr('Data stays on this computer','数据留在本机')}</small></div></div>`;
 }
 
 function renderTopbar() {
@@ -537,8 +546,8 @@ function renderTopbar() {
     </div>`;
 }
 
-function pageHeading(eyebrow, title, subtitle, right = '') {
-  return `<div class="page-heading"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="heading-actions">${right}</div></div>`;
+function pageHeading(title, subtitle, right = '') {
+  return `<div class="page-heading"><div><h1>${title}</h1><p>${subtitle}</p></div><div class="heading-actions">${right}</div></div>`;
 }
 
 function renderContent() {
@@ -559,59 +568,93 @@ function renderContent() {
 }
 
 function renderOverview() {
-  const overview = state.overview || { counts: {}, running: [], approvals: 0, recent: [], active: 0, maxParallel: 2, usage: {} };
+  const overview = state.overview || { counts: {}, maxParallel: 2, usage: {} };
   const counts = overview.counts || {};
-  const tasks = state.tasks.slice(0, 5);
-  const agents = state.agents;
-  const totalTasks = Object.values(counts).reduce((sum, count) => sum + count, 0);
   const project = selectedProject();
-  const projectTasks = state.tasks.filter(task => task.project_id === project?.id);
+  const projectTasks = state.tasks.filter(task => task.project_id === project?.id && !task.parent_id);
   const completed = projectTasks.filter(task => task.status === 'completed').length;
-  const progress = projectTasks.length ? Math.round(100 * completed / projectTasks.length) : 0;
   const team = state.teams.find(item => item.id === project?.team_id);
-  const projectMembers = team?.members || [];
-  const activeApprovals = state.approvals.filter((approval) => approval.status === 'pending');
+  const tasks = state.tasks.filter(task => !task.parent_id).slice(0, 6);
+  const running = state.tasks.filter(task => task.status === 'running');
+  const queued = state.tasks.filter(task => task.status === 'queued');
+  const busy = new Set([...running, ...queued].map(task => task.agent_id));
+  const idle = state.agents.filter(agent => agent.enabled && !busy.has(agent.id));
+  const attention = attentionItems();
   const warnings = [
     state.health?.tools?.agy && !state.health.tools.agy.available && state.health.tools.antigravity_desktop?.available
       ? ['Antigravity 桌面端已就绪，尚未检测到官方 `agy` CLI；目前可将任务 Worktree 交给 IDE 人工执行。', 'notice'] : null,
     state.health?.tools?.opencode?.model_status === 'database_error'
       ? ['OpenCode 模型列表读取失败：本机数据库缺少 session 表。Agent Hub 不会修改其数据库或凭据。', 'warning'] : null,
   ].filter(Boolean);
+  if (!project) return `<section class="panel empty-panel">${emptyState('folder', '先连接一个本地 Git 仓库', 'Agent Hub 会为每个任务创建独立 Worktree，不会直接在你的主工作目录里修改。', '连接项目', 'new-project')}</section>`;
   return `
-    <section class="overview-heading"><h1>工作区概况</h1><button class="button button-secondary button-small" data-action="new-project">${icon('plus')}连接项目</button></section>
-    ${warnings.length ? `<div class="notice-stack">${warnings.map(([text, kind]) => `<div class="inline-notice ${kind}"><span>${kind === 'warning' ? '!' : 'i'}</span><div>${esc(text)}</div><button class="icon-button" data-action="page" data-page="settings">查看配置${icon('arrow')}</button></div>`).join('')}</div>` : ''}
-    ${project ? `<section class="project-focus"><div class="focus-top"><div><div class="focus-label"><span class="pulse-dot"></span>${tr('ACTIVE PROJECT','当前项目')}</div>
-        <h2 translate="no">${esc(project.name)}</h2><button class="focus-team" data-action="project-team"><span>${projectMembers.slice(0,5).map(m => `<span class="focus-brand" title="${esc(teamDisplayName(m))}">${brand(m.provider,m.name)}</span>`).join('')}</span>${esc(team?.name || '未绑定团队')}${icon('arrow')}</button></div>
-        <div class="focus-chart" style="--completion:${progress}%"><strong>${progress}%</strong><small>${completed} / ${projectTasks.length} ${tr('done','完成')}</small></div></div>
-      <div class="focus-footer">${project.github_repo ? `<button data-action="${project.auto_delivery?'edit-project':'enable-delivery'}" data-id="${esc(project.id)}">${icon('github')}${project.auto_delivery ? tr('Auto delivery on','已开启自动交付') : tr('Enable auto delivery','开启自动交付')}</button>`:''}<button data-action="select-project" data-id="${esc(project.id)}">${icon('layers')}查看任务流</button>
-      <button data-action="project-git" data-id="${esc(project.id)}">${icon('branch')}${tr('Project Git','项目 Git')}</button><button data-action="ask-project">${icon('spark')}在当前项目提问</button><button data-action="edit-project" data-id="${esc(project.id)}">${icon('settings')}项目设置</button></div></section>` : ''}
-    <div class="scope-heading"><span>所有项目</span><small>${tr('Concurrent runs','并发运行')} ${counts.running || 0} / ${overview.maxParallel}</small></div>
-    <section class="metric-grid">
-      ${metricCard('任务总数', totalTasks, `${numberLabel(counts.completed || 0)} 已完成`, 'layers', 'blue', 'tasks')}
-      ${metricCard('Agent 运行中', counts.running || 0, `${numberLabel(agents.filter((agent) => agent.enabled).length)} 个已启用`, 'activity', 'green', 'teams')}
-      ${metricCard('等待人工审批', activeApprovals.length, activeApprovals.length ? '需要 Human Owner 处理' : '审批中心为空', 'check', 'purple', 'approvals')}
-      ${metricCard('今日 Token', overview.usage?.total_tokens || 0, overview.usage?.reported_runs ? `${overview.usage.reported_runs} 次运行提供用量` : '仅统计 CLI 报告的用量', 'spark', 'orange', 'activity')}
+    <section class="project-bar">
+      <div class="project-bar-main"><h1 translate="no">${esc(project.name)}</h1>
+        <div class="project-bar-meta"><button class="focus-team" data-action="project-team"><span>${(team?.members || []).slice(0,6).map(m => `<span class="focus-brand" title="${esc(teamDisplayName(m))}">${brand(m.provider,m.name)}</span>`).join('')}</span>${esc(team?.name || '未绑定团队')}</button>
+          <span class="project-progress"><progress max="${projectTasks.length || 1}" value="${completed}" aria-label="${tr('Completed tasks','已完成任务')}"></progress>${completed} / ${projectTasks.length} ${tr('done','完成')}</span></div></div>
+      <div class="project-bar-actions">
+        ${project.github_repo ? `<button class="button button-quiet button-small" data-action="${project.auto_delivery?'edit-project':'enable-delivery'}" data-id="${esc(project.id)}">${icon('github')}${project.auto_delivery ? tr('Auto delivery on','已开启自动交付') : tr('Enable auto delivery','开启自动交付')}</button>`:''}
+        <button class="button button-quiet button-small" data-action="project-git" data-id="${esc(project.id)}">${icon('branch')}${tr('Project Git','项目 Git')}</button>
+        <button class="button button-quiet button-small" data-action="edit-project" data-id="${esc(project.id)}">${icon('settings')}项目设置</button></div>
     </section>
+    ${warnings.length ? `<div class="notice-stack">${warnings.map(([text, kind]) => `<div class="inline-notice ${kind}"><span>${kind === 'warning' ? '!' : 'i'}</span><div>${esc(text)}</div><button class="icon-button" data-action="page" data-page="settings">查看配置${icon('arrow')}</button></div>`).join('')}</div>` : ''}
+    <section class="work-section"><div class="section-bar"><h2>${tr('Working now','正在工作')}<small>${tr('All projects','全部项目')}</small></h2>
+        <span class="section-facts"><span>${tr('Running','运行')} <b>${running.length} / ${overview.maxParallel}</b></span><span>${tr('Queued','排队')} <b>${queued.length}</b></span><button class="fact-link" data-action="page" data-page="activity">${tr('Tokens today','今日 Token')} <b>${numberLabel(overview.usage?.total_tokens || 0)}</b></button></span></div>
+      ${running.length || queued.length ? `<div class="lane-grid">${[...running, ...queued].map(laneCard).join('')}</div>` : `<div class="lane-empty">${tr('No agent is working. Create a task to start one.','现在没有 Agent 在工作，新建任务即可开始。')}</div>`}
+      ${idle.length ? `<div class="idle-row"><span>${tr('Idle','空闲')}</span>${idle.map(agent => `<button class="idle-chip" data-action="edit-agent" data-id="${esc(agent.id)}">${brand(agent.provider,agent.name)}<span>${esc(teamDisplayName(agent))}</span>${agent.mode === 'manual' ? `<small>${tr('Manual','手动')}</small>` : ''}</button>`).join('')}</div>` : ''}
+    </section>
+    ${attention.length ? `<section class="work-section"><div class="section-bar"><h2>${tr('Needs you','需要你处理')}<span class="count-pill">${attention.length}</span></h2>${counts.awaiting_approval ? `<button class="text-button" data-action="page" data-page="approvals">查看审批 ${icon('arrow')}</button>` : ''}</div>
+      <div class="panel attention-list">${attention.slice(0, 6).map(attentionRow).join('')}${attention.length > 6 ? `<button class="attention-more" data-action="all-tasks">${tr(`${attention.length - 6} more on the task board`,`任务流中还有 ${attention.length - 6} 项`)}</button>` : ''}</div></section>` : ''}
     <div class="dashboard-grid">
-      <section class="panel task-panel"><div class="panel-heading"><div><h3>最近任务</h3></div><button class="text-button" data-action="all-tasks">全部任务 ${icon('arrow')}</button></div>
-        ${tasks.length ? `<div class="task-list">${tasks.map(taskRow).join('')}</div>` : emptyState('layers', '任务流已经准备好', '添加项目后，新建任务或从 GitHub Issue 同步工作。', '连接项目', 'new-project')}
+      <section class="panel task-panel"><div class="panel-heading"><h3>最近任务</h3><button class="text-button" data-action="all-tasks">全部任务 ${icon('arrow')}</button></div>
+        ${tasks.length ? `<div class="task-list">${tasks.map(taskRow).join('')}</div>` : emptyState('layers', '任务流已经准备好', '添加项目后，新建任务或从 GitHub Issue 同步工作。', '新建任务', 'new-task')}
       </section>
-      <section class="panel team-panel live-agents"><div class="panel-heading"><div><div class="eyebrow">${tr('ALL PROJECTS','全部项目')}</div><h3>${tr('Agent activity','成员工作状态')}</h3></div><button class="text-button" data-action="page" data-page="teams">管理团队${icon('arrow')}</button></div>
-        <div class="agent-mini-list">${[...agents].sort((a,b)=>activityRank(a)-activityRank(b)).map(agent=>agentMini(agent)).join('')}</div>
-      </section>
-    </div>
-    <div class="dashboard-grid lower-grid">
-      <section class="panel approval-panel"><div class="panel-heading"><div><div class="eyebrow">HUMAN IN THE LOOP</div><h3>待你决定</h3></div><span class="count-pill">${activeApprovals.length} 项</span></div>
-        ${activeApprovals.length ? `<div class="approval-preview-list">${activeApprovals.slice(0, 2).map((approval) => `<button class="approval-preview" data-action="page" data-page="approvals"><span class="approval-icon">${icon('check')}</span><span><strong>${esc(approval.title)}</strong><small>${esc(approval.project_name)} · ${fullDate(approval.created_at)}</small></span>${icon('arrow')}</button>`).join('')}</div>` : emptyState('check', '審批中心清爽', 'Agent 完成工作后，结果会在这里等你验收。')}
-      </section>
-      <section class="panel activity-panel"><div class="panel-heading"><div><div class="eyebrow">AUDIT TRAIL</div><h3>最近动态</h3></div><button class="text-button" data-action="page" data-page="activity">查看记录 ${icon('arrow')}</button></div>
-        ${state.activity.length ? `<div class="activity-list compact">${state.activity.slice(0, 4).map(activityRow).join('')}</div>` : emptyState('activity', '运行记录已开启', '派遣、交接与审批都会记入本地审计记录。')}
+      <section class="panel activity-panel"><div class="panel-heading"><h3>最近动态</h3><button class="text-button" data-action="page" data-page="activity">查看记录 ${icon('arrow')}</button></div>
+        ${state.activity.length ? `<div class="activity-list compact">${state.activity.slice(0, 6).map(activityRow).join('')}</div>` : emptyState('activity', '运行记录已开启', '派遣、交接与审批都会记入本地审计记录。')}
       </section>
     </div>`;
 }
 
-function metricCard(label, value, foot, glyph, tone, page) {
-  return `<button class="metric-card" data-action="${page === 'tasks' ? 'all-tasks' : 'page'}" data-page="${page}"><span class="metric-card-top"><span>${label}</span><span class="metric-icon tone-${tone}">${icon(glyph)}</span></span><strong>${numberLabel(value)}</strong><small>${esc(foot)}</small></button>`;
+const partsOf = (id) => state.tasks.filter(task => task.parent_id === id)
+  .sort((a,b) => a.wave - b.wave || Date.parse(a.created_at) - Date.parse(b.created_at));
+
+// Parts are titled "parent · part". Drop the prefix wherever the parent is already shown.
+function partTitle(task) {
+  const prefix = `${state.tasks.find(item => item.id === task.parent_id)?.title} · `;
+  return task.title.startsWith(prefix) ? task.title.slice(prefix.length) : task.title;
+}
+
+const canRetry = (task) => {
+  const agent = agentById(task.agent_id);
+  return ['failed','paused'].includes(task.status) && agent?.enabled && agent.mode === 'cli';
+};
+
+function attentionItems() {
+  const order = ['failed','delivery_failed','awaiting_approval','changes_requested','awaiting_review'];
+  const blocked = state.tasks.filter(isBlocked);
+  const covered = new Set(blocked.map(task => task.id));
+  return [...blocked, ...state.tasks.filter(task => order.includes(task.status) && !(task.status === 'failed' && covered.has(task.parent_id)))
+    .sort((a,b) => order.indexOf(a.status) - order.indexOf(b.status))];
+}
+
+function attentionRow(task) {
+  const [status, tone] = taskStatus(task);
+  const action = isBlocked(task) ? ['task-detail', tr('Handle','去处理')] : task.status === 'awaiting_approval' ? ['page', tr('Review','去验收')]
+    : task.status === 'delivery_failed' ? ['retry-delivery', tr('Retry delivery','重试交付')]
+      : canRetry(task) ? ['run-task', tr('Retry','重试')] : ['task-detail', tr('Open','查看')];
+  return `<div class="attention-row"><button class="attention-main" data-action="task-detail" data-id="${esc(task.id)}"><span class="avatar avatar-small">${brand(task.agent_provider, task.agent_name)}</span>
+      <span><strong translate="no">${esc(task.title)}</strong><small translate="no">${esc(task.project_name)} · ${esc(teamDisplayName({name:task.agent_name}) || tr('Unassigned','待分配'))}</small></span><span class="status-badge ${tone}"><i></i>${status}</span></button>
+    <button class="button button-secondary button-small" data-action="${action[0]}" ${action[0] === 'page' ? 'data-page="approvals"' : `data-id="${esc(task.id)}"`}>${action[1]}</button></div>`;
+}
+
+function laneCard(task) {
+  const run = task.status === 'running';
+  const parent = task.parent_id && state.tasks.find(item => item.id === task.parent_id);
+  return `<button class="lane-card ${run ? 'is-running' : ''}" data-action="task-detail" data-id="${esc(task.id)}">
+    <span class="lane-head"><span class="avatar">${brand(task.agent_provider, task.agent_name)}</span><span><strong>${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</strong><small translate="no">${esc(task.active_model || tr('CLI default','CLI 默认模型'))}</small></span>
+      ${run && task.run_started_at ? `<time data-start="${esc(task.run_started_at)}">${elapsed(task.run_started_at)}</time>` : `<span class="status-badge blue"><i></i>排队中</span>`}</span>
+    <span class="lane-title" translate="no">${esc(parent ? partTitle(task) : task.title)}</span>
+    <span class="lane-foot"><span class="lane-where" translate="no">${esc(parent ? parent.title : task.project_name)}</span><span class="lane-stage" ${run ? `data-run-label="${esc(task.run_id)}"` : ''}>${esc(workLabel(task))}</span></span></button>`;
 }
 
 function emptyState(glyph, title, text, actionLabel = '', action = '') {
@@ -619,22 +662,20 @@ function emptyState(glyph, title, text, actionLabel = '', action = '') {
 }
 
 function taskRow(task) {
-  const [status, tone] = getStatus(task.status);
+  const [status, tone] = taskStatus(task);
   return `<button class="task-row" data-action="task-detail" data-id="${esc(task.id)}"><span class="task-priority ${esc(task.priority || 'normal')}"></span><span class="task-main"><strong>${esc(task.title)}</strong><small>${esc(task.project_name)}${task.issue_number ? ` <b>·</b> #${task.issue_number}` : ''}</small></span><span class="task-owner"><span class="avatar avatar-small">${brand(task.agent_provider, task.agent_name)}</span><span>${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</span></span><span class="status-badge ${tone}"><i></i>${status}</span><span class="row-time">${dateLabel(task.updated_at)}</span>${icon('arrow', 'row-chevron')}</button>`;
 }
 
-const workOrder = ['running','queued','changes_requested','paused','failed','awaiting_approval','awaiting_review'];
+const workOrder = ['running','waiting_parts','queued','changes_requested','paused','failed','awaiting_approval','awaiting_review'];
 function agentWork(agent) {
   return state.tasks.filter(task=>task.agent_id===agent.id && workOrder.includes(task.status))
     .sort((a,b)=>workOrder.indexOf(a.status)-workOrder.indexOf(b.status));
 }
-function activityRank(agent) {
-  const task = agentWork(agent)[0];
-  return task ? workOrder.indexOf(task.status) : agent.enabled ? 8 : 9;
-}
 function elapsed(iso) {
   const seconds = Math.max(0,Math.floor((Date.now()-Date.parse(iso))/1000));
-  return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
+  const pad = value => String(value).padStart(2,'0');
+  const hours = Math.floor(seconds/3600);
+  return `${hours ? `${hours}:${pad(Math.floor(seconds/60)%60)}` : Math.floor(seconds/60)}:${pad(seconds%60)}`;
 }
 function workLabel(task) {
   const labels = { reading:tr('Reading files','读取文件'), editing:tr('Editing files','编辑文件'), command:tr('Running a command','执行命令'), responding:tr('Writing a reply','生成回复'), working:tr('Working','处理中') };
@@ -650,7 +691,7 @@ function agentMini(agent, compact = false) {
   return rows.map(task => {
     const run = task?.status==='running';
     const link = task || last;
-    const status = task ? translateText(getStatus(task.status)[0]) : !agent.enabled ? translateText('已停用') : agent.mode==='manual' ? tr('Manual','手动') : tr('Idle','空闲');
+    const status = task ? translateText(taskStatus(task)[0]) : !agent.enabled ? translateText('已停用') : agent.mode==='manual' ? tr('Manual','手动') : tr('Idle','空闲');
     const where = task ? `${task.project_name} · ${task.issue_number ? `#${task.issue_number} ` : ''}${task.title}`
       : last ? `${tr('Last completed','上次完成')} · ${last.title}` : tr('No active task','暂无执行中任务');
     return `<button class="agent-mini work-row ${run ? 'is-running' : ''}" data-action="${link?'task-detail':'edit-agent'}" data-id="${esc(link?.id || agent.id)}">
@@ -690,12 +731,12 @@ function readableRunLog(output = '') {
 
 function renderProjects() {
   const projects = state.projects;
-  return `${pageHeading('PROJECT WORKSPACES', '项目空间', '每个项目拥有独立仓库配置、GitHub 同步策略、Agent Team 和隔离执行目录。', `<button class="button button-primary" data-action="new-project">${icon('plus')}连接项目</button>`)}
+  return `${pageHeading('项目空间', '每个项目拥有独立仓库配置、GitHub 同步策略、Agent Team 和隔离执行目录。', `<button class="button button-primary" data-action="new-project">${icon('plus')}连接项目</button>`)}
     ${projects.length ? `<section class="project-grid">${projects.map((project) => `<article class="project-card"><div class="project-card-top"><span class="project-symbol">${icon('folder')}</span><button class="icon-button" data-action="edit-project" data-id="${esc(project.id)}">${icon('dots')}</button></div><h3>${esc(project.name)}</h3><div class="project-path">${esc(project.path)}</div><div class="project-repo">${project.github_repo ? `${icon('github')}<span>${esc(project.github_repo)}</span>` : `<span class="text-muted">尚未配置 GitHub 仓库</span>`}</div><div class="project-stats"><span><b>${project.task_count || 0}</b> 个任务</span><span><b>${project.running_count || 0}</b> 运行中</span><span><b>${project.pending_count || 0}</b> 待处理</span></div><div class="project-card-footer"><span class="tiny-status">${icon('users')}${esc(project.team_name || '未绑定团队')} · ${esc(project.base_ref)}</span><button class="button button-quiet button-small" data-action="select-project" data-id="${esc(project.id)}">打开项目${icon('arrow')}</button></div></article>`).join('')}</section>` : `<section class="panel empty-panel">${emptyState('folder', '先连接一个本地 Git 仓库', 'Agent Hub 会为每个任务创建独立 Worktree，不会直接在你的主工作目录里修改。', '连接项目', 'new-project')}</section>`}`;
 }
 
 function renderTasks() {
-  return `${pageHeading('TASK OPERATIONS', '任务流', tr('Search by issue number, title, project or agent.', '按 Issue 编号、标题、项目或成员搜索。'), '')}
+  return `${pageHeading('任务流', tr('Search by issue number, title, project or agent.', '按 Issue 编号、标题、项目或成员搜索。'), '')}
     <div class="filter-strip"><label class="search-field">${icon('search')}<input type="search" id="task-search" value="${esc(state.taskSearch)}" placeholder="搜索任务、项目或 Agent…" /></label><select id="task-project-filter" class="select-control" aria-label="项目"><option value="">全部项目</option>${state.projects.map((project) => `<option value="${esc(project.id)}" ${state.filterProjectId === project.id ? 'selected' : ''}>${esc(project.name)}</option>`).join('')}</select><span class="filter-count"></span></div>
     <div class="kanban-board"></div>`;
 }
@@ -703,7 +744,7 @@ function renderTasks() {
 function filterTasks() {
   const columns = [
     ['待处理', ['draft', 'queued', 'failed', 'paused','delivery_failed']],
-    ['正在执行', ['running','delivering']],
+    ['正在执行', ['running','waiting_parts','delivering']],
     ['待审核 / 审批', ['awaiting_review', 'awaiting_approval', 'changes_requested']],
     ['已交付', ['completed', 'cancelled']],
   ];
@@ -711,25 +752,55 @@ function filterTasks() {
   const term = state.taskSearch.trim().toLowerCase();
   const tasks = state.tasks.filter(task => (!projectId || task.project_id === projectId) && (!term || (/^#\d+$/.test(term)
     ? term === `#${task.issue_number}`
-    : `${task.title} ${task.description || ''} ${task.project_name} ${task.agent_name || ''} ${task.agent_provider || ''} ${translateText(getStatus(task.status)[0])}`.toLowerCase().includes(term))));
-  document.querySelector('.filter-count').textContent = translateText(`${tasks.length} 项任务`);
+    : `${task.title} ${task.description || ''} ${task.project_name} ${task.agent_name || ''} ${task.agent_provider || ''} ${translateText(taskStatus(task)[0])}`.toLowerCase().includes(term))));
+  document.querySelector('.filter-count').textContent = translateText(`${tasks.filter(task => !tasks.some(item => item.id === task.parent_id)).length} 项任务`);
   const board = document.querySelector('.kanban-board');
+  const shown = new Set(tasks.map(task => task.id));
+  const cards = tasks.filter(task => !shown.has(task.parent_id));
+  const rank = (task) => isBlocked(task) || ['failed','delivery_failed','changes_requested'].includes(task.status) ? 0 : 1;
   board.innerHTML = columns.map(([title, statuses]) => {
-      const items = tasks.filter((task) => statuses.includes(task.status));
+      const items = cards.filter((task) => statuses.includes(task.status)).sort((a,b) => rank(a) - rank(b));
       return `<section class="kanban-column"><div class="kanban-heading"><h3>${title}</h3><span>${items.length}</span><i class="column-dot dot-${title === '正在执行' ? 'green' : title.includes('审核') ? 'purple' : title === '已交付' ? 'blue' : 'gray'}"></i></div><div class="kanban-cards">${items.length ? items.map(taskCard).join('') : `<div class="column-empty">暂无任务</div>`}</div></section>`;
     }).join('');
   translateDom(board);
 }
 
 function taskCard(task) {
-  const [label, tone] = getStatus(task.status);
-  return `<button class="kanban-card" data-action="task-detail" data-id="${esc(task.id)}"><div class="task-card-tags"><span class="source-tag ${task.source === 'github' ? 'github-tag' : ''}">${task.source === 'github' ? `${icon('github')}#${task.issue_number}` : 'LOCAL'}</span><span class="status-badge ${tone}"><i></i>${label}</span></div><strong>${esc(task.title)}</strong><p>${esc((task.description || '').slice(0, 135))}${task.description?.length > 135 ? '…' : ''}</p><div class="kanban-card-footer"><span>${esc(task.project_name)}</span><span class="avatar avatar-small" title="${esc(task.agent_name || '待分配')}">${brand(task.agent_provider, task.agent_name)}</span></div></button>`;
+  const [label, tone] = taskStatus(task);
+  const run = task.status === 'running';
+  const parts = partsOf(task.id);
+  const done = parts.filter(part => part.status === 'completed').length;
+  return `<article class="kanban-card priority-${esc(task.priority || 'normal')} ${run ? 'is-running' : ''}"><button class="card-open" data-action="task-detail" data-id="${esc(task.id)}">
+      <span class="task-card-tags"><span class="status-badge ${tone}"><i></i>${label}</span>${['high','urgent'].includes(task.priority) ? `<span class="priority-tag">${task.priority === 'urgent' ? '紧急' : tr('High','高优先级')}</span>` : ''}${run && task.run_started_at ? `<time data-start="${esc(task.run_started_at)}">${elapsed(task.run_started_at)}</time>` : ''}</span>
+      <strong translate="no">${esc(task.title)}</strong>
+      ${task.description && !parts.length ? `<span class="card-description" translate="no">${esc(task.description.slice(0, 135))}</span>` : ''}
+      <span class="kanban-card-footer"><span class="avatar avatar-small">${brand(task.agent_provider, task.agent_name)}</span><span class="card-owner">${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</span><span class="card-context" translate="no">${task.issue_number ? `#${task.issue_number}` : esc(task.project_name)}</span></span></button>
+    ${parts.length ? `<div class="card-parts"><div class="card-parts-head"><span>${tr('Parts','子任务')}</span><span>${done} / ${parts.length}</span></div>${parts.map(part => {
+      const [partLabel, partTone] = getStatus(part.status);
+      return `<button class="card-part" data-action="task-detail" data-id="${esc(part.id)}" title="${esc(partTitle(part))}"><span class="part-brand">${brand(part.agent_provider, part.agent_name)}</span><span translate="no">${esc(partTitle(part))}</span><small class="part-status ${partTone}">${partLabel}</small></button>`;
+    }).join('')}</div>` : ''}</article>`;
+}
+
+function partsSection(task) {
+  const parts = partsOf(task.id);
+  if (!parts.length) return '';
+  const waves = [...new Set(parts.map(part => part.wave))];
+  return `<div class="detail-section-title"><strong>${tr('Parts','子任务')}</strong><span>${parts.filter(part => part.status === 'completed').length} / ${parts.length} ${tr('done','完成')}</span></div>
+    ${isBlocked(task) ? `<div class="delivery-note blocked">${icon('activity')}<span>${tr('Retry or cancel each failed part. The task waits until you do.','请重试或取消失败的子任务，主任务会一直等你处理。')}</span></div>` : ''}
+    ${waves.map(wave => `${waves.length > 1 ? `<div class="wave-label">${tr(`Wave ${wave}`,`第 ${wave} 批`)}</div>` : ''}<div class="part-list">${parts.filter(part => part.wave === wave).map(part => {
+      const [label, tone] = getStatus(part.status);
+      let files = [];
+      try { files = JSON.parse(part.part_files || '[]'); } catch { /* keep the row without paths */ }
+      return `<div class="part-row"><button class="part-open" data-action="task-detail" data-id="${esc(part.id)}"><span class="avatar avatar-small">${brand(part.agent_provider, part.agent_name)}</span>
+        <span><strong translate="no">${esc(partTitle(part))}</strong><small translate="no">${esc([teamDisplayName({name:part.agent_name || ''}), ...files].filter(Boolean).join(' · '))}</small></span><span class="status-badge ${tone}"><i></i>${label}</span></button>
+        ${canRetry(part) ? `<button class="button button-secondary button-small" data-action="run-task" data-id="${esc(part.id)}">${tr('Retry','重试')}</button><button class="button button-quiet button-small danger-text" data-action="cancel-task" data-id="${esc(part.id)}">取消</button>` : ''}</div>`;
+    }).join('')}</div>`).join('')}`;
 }
 
 function teamLead(id, dispatcher = false) {
   const agent = agentById(id);
   return `<div class="team-lead-person">
-    <span class="role-capsule ${dispatcher ? 'dispatcher-capsule' : 'orchestrator-capsule'}">${dispatcher ? 'DISPATCHER' : 'MAIN ORCHESTRATOR'}</span>
+    <span class="role-capsule ${dispatcher ? 'dispatcher-capsule' : 'orchestrator-capsule'}">${dispatcher ? tr('Dispatcher','派遣') : tr('Lead','主控')}</span>
     <span class="avatar">${brand(agent?.provider, agent?.name)}</span>
     <span><strong title="${esc(agent?.name || '')}">${esc(agent ? teamDisplayName(agent) : '未指定')}</strong><small>${dispatcher ? '分类、派遣与状态摘要' : '负责规划、拆解与验收'}</small></span>
   </div>`;
@@ -779,13 +850,13 @@ function renderTeams() {
     return runtime?.available && runtime.authenticated !== false && agent.enabled && agent.mode !== 'manual'
       && !(agent.provider === 'opencode' && runtime.model_status !== 'available');
   }).length;
-  return `${pageHeading('TEAM DESIGN', 'Agent 团队', '每个项目可以绑定独立团队；为主控、Dispatcher 与执行成员分别选择 Provider、模型和仓库权限。', right)}
-    <section class="team-selector-bar"><div><div class="eyebrow">ACTIVE TEAM</div><strong>${esc(activeTeam?.name || '尚未创建团队')}</strong><small>${esc(activeTeam?.description || '新建团队并选择成员、主控与 Dispatcher。')}</small></div><select id="team-selector" class="select-control" ${state.teams.length ? '' : 'disabled'}>${state.teams.map((team) => `<option value="${esc(team.id)}" ${team.id === state.selectedTeamId ? 'selected' : ''}>${esc(teamLabel(team))}</option>`).join('') || '<option value="">尚未选择团队</option>'}</select><button class="button button-secondary button-small" data-action="edit-team" data-id="${esc(activeTeam?.id || '')}" ${activeTeam ? '' : 'disabled'}>编辑团队</button></section>
-    <section class="team-overview-strip"><div><span class="team-overview-icon tone-blue">${icon('users')}</span><span><small>团队人数</small><strong>${activeTeam?.members.length || 0}</strong></span></div><div><span class="team-overview-icon tone-green">${icon('activity')}</span><span><small>可运行 Agent</small><strong>${readyAgents}</strong></span></div><div><span class="team-overview-icon tone-purple">${icon('layers')}</span><span><small>已配置 Agent</small><strong>${state.agents.length}</strong></span></div><div class="team-overview-note">CLI 状态、模型与仓库权限一览</div></section>
-    ${activeTeam ? `<section class="team-structure"><div class="team-structure-heading"><div><div class="eyebrow">LEADERSHIP</div><strong>编排与任务分派</strong></div><span class="member-strip-label">${leadershipCount(activeTeam.members.length,[activeTeam.orchestrator_agent_id,activeTeam.dispatcher_agent_id])}</span></div>
+  return `${pageHeading('Agent 团队', '每个项目可以绑定独立团队；为主控、Dispatcher 与执行成员分别选择 Provider、模型和仓库权限。', right)}
+    <section class="team-selector-bar"><div><strong>${esc(activeTeam?.name || '尚未创建团队')}</strong><small>${esc(activeTeam?.description || '新建团队并选择成员、主控与 Dispatcher。')}</small></div><select id="team-selector" class="select-control" ${state.teams.length ? '' : 'disabled'}>${state.teams.map((team) => `<option value="${esc(team.id)}" ${team.id === state.selectedTeamId ? 'selected' : ''}>${esc(teamLabel(team))}</option>`).join('') || '<option value="">尚未选择团队</option>'}</select><button class="button button-secondary button-small" data-action="edit-team" data-id="${esc(activeTeam?.id || '')}" ${activeTeam ? '' : 'disabled'}>编辑团队</button></section>
+    <section class="team-overview-strip"><div><span class="team-overview-icon tone-blue">${icon('users')}</span><span><small>团队人数</small><strong>${activeTeam?.members.length || 0}</strong></span></div><div><span class="team-overview-icon tone-green">${icon('activity')}</span><span><small>可运行 Agent</small><strong>${readyAgents}</strong></span></div><div><span class="team-overview-icon tone-purple">${icon('layers')}</span><span><small>已配置 Agent</small><strong>${state.agents.length}</strong></span></div></section>
+    ${activeTeam ? `<section class="team-structure"><div class="team-structure-heading"><div><strong>编排与任务分派</strong></div><span class="member-strip-label">${leadershipCount(activeTeam.members.length,[activeTeam.orchestrator_agent_id,activeTeam.dispatcher_agent_id])}</span></div>
       <div class="team-lead">${teamLead(activeTeam.orchestrator_agent_id)}<span class="team-connector">↔</span>${teamLead(activeTeam.dispatcher_agent_id, true)}</div>
-      <div class="team-members-strip"><span class="member-strip-label">TEAM ROSTER · ${activeTeam.members.length}</span>${activeTeam.members.map(memberChip).join('')}</div></section>` : `<section class="panel empty-panel">${emptyState('users', '尚未创建团队', '新建一个 Team，设置 Orchestrator 和成员，然后将项目连接到该团队。', '创建团队', 'new-team')}</section>`}
-    <div class="agent-roster-heading"><div><div class="eyebrow">AGENT ROSTER</div><h2>Agent 目录</h2><p>配置 CLI 连接、模型、角色与工作区权限。</p></div></div>
+      <div class="team-members-strip"><span class="member-strip-label">${tr('Members','团队成员')} · ${activeTeam.members.length}</span>${activeTeam.members.map(memberChip).join('')}</div></section>` : `<section class="panel empty-panel">${emptyState('users', '尚未创建团队', '新建一个 Team，设置 Orchestrator 和成员，然后将项目连接到该团队。', '创建团队', 'new-team')}</section>`}
+    <div class="agent-roster-heading"><div><h2>Agent 目录</h2><p>配置 CLI 连接、模型、角色与工作区权限。</p></div></div>
     <div class="agent-directory-controls"><label class="search-field">${icon('search')}<input id="agent-search" value="${esc(state.agentSearch)}" placeholder="搜索 Agent、Provider 或角色" /></label><span class="count-pill" id="agent-roster-count">${agentTerm ? `显示 ${roster.length} 个匹配结果` : `${state.agents.length} 个 Agent`}</span></div>
     <section class="team-grid">${roster.length ? roster.map((agent) => {
       const runtime = runtimeForAgent(agent);
@@ -820,10 +891,10 @@ function renderGitHub() {
   const project = selectedProject();
   const issueTasks = state.tasks.filter((task) => task.source === 'github' && !task.issue_closed && (!project || task.project_id === project.id));
   const syncButton = `${project ? `<button class="button button-secondary button-small" data-action="project-git" data-id="${esc(project.id)}">${icon('branch')}${tr('Project Git','项目 Git')}</button>` : ''}<button class="button button-primary button-small" data-action="sync-github" ${project?.github_repo ? '' : 'disabled'}>${icon('refresh')}同步 Issues</button>`;
-  return `${pageHeading('GITHUB WORKFLOW', 'GitHub 工作台', project?.auto_delivery ? tr('Automatic delivery is on. Approve a reviewed PR here to merge and close its issue.', '已开启自动交付，验收通过后合并 PR 并关闭关联 Issue。') : tr('Sync issues and track pull requests. Enable automatic delivery in repository settings.', '同步 Issue 并跟踪 PR，可在仓库设置中开启自动交付。'), syncButton)}
+  return `${pageHeading('GitHub 工作台', project?.auto_delivery ? tr('Automatic delivery is on. Approve a reviewed PR here to merge and close its issue.', '已开启自动交付，验收通过后合并 PR 并关闭关联 Issue。') : tr('Sync issues and track pull requests. Enable automatic delivery in repository settings.', '同步 Issue 并跟踪 PR，可在仓库设置中开启自动交付。'), syncButton)}
     <div class="github-connect-card"><div class="github-badge">${icon('github')}</div><div class="github-connect-copy"><strong>${esc(project?.github_repo || '还没有连接 GitHub 仓库')}</strong><p>${project?.github_repo ? '由 GitHub CLI 使用本机现有登录状态；Agent Hub 不读取 GitHub Token。' : '先连接一个本地 Git 项目，再填写 GitHub owner/repo。'}</p></div><span class="connection-state ${state.github?.connected ? 'connected' : 'disconnected'}"><i class="status-light"></i>${state.github?.connected ? 'gh 已登录' : '等待 gh auth login'}</span><button class="button button-secondary button-small" data-action="${project ? 'edit-project' : 'new-project'}" ${project ? `data-id="${esc(project.id)}"` : ''}>${project ? '仓库设置' : '连接仓库'}</button></div>
-    <div class="github-grid"><section class="panel"><div class="panel-heading"><div><div class="eyebrow">ISSUE INBOX</div><h3>开放 Issues</h3></div><span class="count-pill">${issueTasks.length}</span></div>${issueTasks.length ? `<div class="task-list">${issueTasks.map(taskRow).join('')}</div>` : emptyState('github', 'Issue 收件箱为空', project?.github_repo ? '同步当前仓库的开放 Issue，任务会按仓库映射去重。' : '项目连接后可以从这里导入开放 Issue。')}</section>
-      <section class="panel"><div class="panel-heading"><div><div class="eyebrow">PULL REQUESTS</div><h3>Pull Requests</h3></div><button class="icon-button" data-action="load-pulls" ${project?.github_repo ? '' : 'disabled'}>${icon('refresh')}</button></div>${state.pulls.length ? `<div class="pull-list">${state.pulls.map((pull) => `<a class="pull-row" href="${esc(pull.url)}" target="_blank" rel="noreferrer"><span class="pull-state ${String(pull.state).toLowerCase()}">${esc(pull.state)}</span><span><strong>#${pull.number} ${esc(pull.title)}</strong><small>${esc(pull.headRefName)} · 更新于 ${fullDate(pull.updatedAt)}</small></span>${icon('external')}</a>`).join('')}</div>` : emptyState('layers', 'PR 列表待载入', '刷新后查看已连接仓库中的 PR。')}</section></div>
+    <div class="github-grid"><section class="panel"><div class="panel-heading"><div><h3>开放 Issues</h3></div><span class="count-pill">${issueTasks.length}</span></div>${issueTasks.length ? `<div class="task-list">${issueTasks.map(taskRow).join('')}</div>` : emptyState('github', 'Issue 收件箱为空', project?.github_repo ? '同步当前仓库的开放 Issue，任务会按仓库映射去重。' : '项目连接后可以从这里导入开放 Issue。')}</section>
+      <section class="panel"><div class="panel-heading"><div><h3>Pull Requests</h3></div><button class="icon-button" data-action="load-pulls" ${project?.github_repo ? '' : 'disabled'}>${icon('refresh')}</button></div>${state.pulls.length ? `<div class="pull-list">${state.pulls.map((pull) => `<a class="pull-row" href="${esc(pull.url)}" target="_blank" rel="noreferrer"><span class="pull-state ${String(pull.state).toLowerCase()}">${esc(pull.state)}</span><span><strong>#${pull.number} ${esc(pull.title)}</strong><small>${esc(pull.headRefName)} · 更新于 ${fullDate(pull.updatedAt)}</small></span>${icon('external')}</a>`).join('')}</div>` : emptyState('layers', 'PR 列表待载入', '刷新后查看已连接仓库中的 PR。')}</section></div>
     <div class="sync-footnote"><span class="tiny-status"><span class="status-light"></span>自动同步 ${project?.auto_sync ? '已开启 · 每 60 秒' : '当前关闭'}</span><span>${tr('Connected through GitHub CLI','通过 GitHub CLI 连接')}</span></div>`;
 }
 
@@ -853,13 +924,13 @@ function renderApprovals() {
   const pending = state.approvals.filter((approval) => approval.status === 'pending');
   const history = state.approvals.filter((approval) => approval.status !== 'pending').slice(0, 12);
   const blocked = state.tasks.filter(t=>t.status==='delivery_failed');
-  return `${pageHeading('HUMAN REVIEW GATE', '人工审批中心', '独立审计、任务验收和 GitHub 评论统一在这里决定。', `<span class="count-pill count-pill-large">${pending.length} 项待决定</span>`)}
+  return `${pageHeading('人工审批中心', '独立审计、任务验收和 GitHub 评论统一在这里决定。', `<span class="count-pill count-pill-large">${pending.length} 项待决定</span>`)}
     ${blocked.length ? `<section class="panel"><div class="panel-heading"><h3>${tr('Delivery needs attention','交付需要处理')}</h3></div>${blocked.map(taskRow).join('')}</section>`:''}
-    ${pending.length ? `<div class="approval-grid">${pending.map((approval) => `<article class="approval-card"><div class="approval-card-top"><span class="approval-type">${approval.kind === 'github_comment' ? 'GITHUB PUBLISH' : approval.kind === 'review' ? 'INDEPENDENT REVIEW' : 'DELIVERY ACCEPTANCE'}</span><time>${fullDate(approval.created_at)}</time></div><h3>${esc(approval.title)}</h3>
+    ${pending.length ? `<div class="approval-grid">${pending.map((approval) => `<article class="approval-card"><div class="approval-card-top"><span class="approval-type">${approval.kind === 'github_comment' ? tr('GitHub comment','GitHub 评论') : approval.kind === 'review' ? tr('Independent review','独立审核') : tr('Delivery','交付验收')}</span><time>${fullDate(approval.created_at)}</time></div><h3>${esc(approval.title)}</h3>
       <div class="approval-context"><span>${esc(approval.project_name)}</span><button class="text-button" data-action="task-detail" data-id="${esc(approval.task_id)}">打开任务 ${icon('arrow')}</button>${approval.issue_url ? `<a href="${esc(approval.issue_url)}" target="_blank" rel="noreferrer">打开 Issue ${icon('external')}</a>` : ''}
       ${approval.pr_url ? `<button class="text-button" data-action="task-git" data-id="${esc(approval.task_id)}">${tr('View diff','查看差异')}</button><a href="${esc(approval.pr_url)}" target="_blank" rel="noreferrer">PR #${esc(approval.pr_url.split('/').at(-1))}</a>`:''}</div>
       ${approval.kind==='review'?deliveryInfo(approval):''}<div class="approval-body" translate="no">${esc(approval.body || '')}</div><div class="approval-card-actions">${decisionButtons(approval)}</div></article>`).join('')}</div>` : blocked.length ? '' : `<section class="panel empty-panel">${emptyState('check', '所有决定都已处理', tr('Reviewed work will appear here for acceptance.','审核通过后在这里验收。'))}</section>`}
-    ${history.length ? `<section class="panel approval-history"><div class="panel-heading"><div><div class="eyebrow">DECISION HISTORY</div><h3>最近处理</h3></div></div><div class="history-list">${history.map((approval) => `<div class="history-row"><span class="history-dot ${approval.status}"></span><strong>${esc(approval.title)}</strong><span>${esc(approval.project_name)}</span><span class="history-state">${approval.status === 'approved' ? '已批准' : approval.status === 'rejected' ? '要求修改' : '已取代'}</span><time>${fullDate(approval.decided_at)}</time></div>`).join('')}</div></section>` : ''}`;
+    ${history.length ? `<section class="panel approval-history"><div class="panel-heading"><div><h3>最近处理</h3></div></div><div class="history-list">${history.map((approval) => `<div class="history-row"><span class="history-dot ${approval.status}"></span><strong>${esc(approval.title)}</strong><span>${esc(approval.project_name)}</span><span class="history-state">${approval.status === 'approved' ? '已批准' : approval.status === 'rejected' ? '要求修改' : '已取代'}</span><time>${fullDate(approval.decided_at)}</time></div>`).join('')}</div></section>` : ''}`;
 }
 
 function activityRow(event) {
@@ -876,6 +947,7 @@ function activityRow(event) {
     git_pull: tr('Pulled changes','拉取更新'), git_branch: tr('Created branch','创建分支'), git_switch: tr('Switched branch','切换分支'),
     run_failed: '运行失败', dispatch_failed: '派遣失败', run_recovered: '恢复中断任务', run_stopped: '停止运行',
     model_fallback: '切换备用模型', manual_handoff: '人工接力', review_changes_requested: 'Changes requested',
+    parts_blocked: tr('Parts failed','子任务失败，等待处理'),
     agent_removed: 'Agent removed', manual_workspace_prepared: 'Manual worktree ready', review_failed: 'Review failed',
     github_comment_decision: 'Comment decision', github_comment_sync_failed: 'Comment sync failed',
     agent_connected: 'Agent connected', agent_auth_required: 'Agent sign-in required', team_updated: 'Team updated', team_created: 'Team created',
@@ -884,7 +956,7 @@ function activityRow(event) {
 }
 
 function renderActivity() {
-  return `${pageHeading('SYSTEM JOURNAL', '运行记录', '本地结构化审计日志记录派遣、消息、模型回退、审批及同步事件。', `<button class="button button-secondary button-small" data-action="refresh">${icon('refresh')}刷新</button>`)}
+  return `${pageHeading('运行记录', '本地结构化审计日志记录派遣、消息、模型回退、审批及同步事件。', `<button class="button button-secondary button-small" data-action="refresh">${icon('refresh')}刷新</button>`)}
     <section class="panel activity-page"><div class="activity-list">${state.activity.length ? state.activity.map(activityRow).join('') : emptyState('activity', '还没有运行事件', '任务与项目创建后，审计记录会出现在这里。')}</div></section>`;
 }
 
@@ -913,14 +985,14 @@ function toolCard(name, label, role, provider) {
 function renderSettings() {
   const tools = state.health?.tools || {};
   const modelNames = (tools.opencode?.models || []).filter(name => /^opencode\/.+-free$/.test(name)).map(name => name.slice(9));
-  return `${pageHeading('RUNTIME & POLICIES', '设置与模型', '复用本机官方登录。所有工作在 localhost 运行，Agent Hub 不读取 OAuth Token 或 Provider 密钥。', `<button class="button button-secondary button-small" data-action="scan-health" ${state.healthBusy ? 'disabled' : ''}>${icon('refresh')}${state.healthBusy ? '检测中…' : '重新检测 CLI'}</button>`)}
+  return `${pageHeading('设置与模型', '复用本机官方登录。所有工作在 localhost 运行，Agent Hub 不读取 OAuth Token 或 Provider 密钥。', `<button class="button button-secondary button-small" data-action="scan-health" ${state.healthBusy ? 'disabled' : ''}>${icon('refresh')}${state.healthBusy ? '检测中…' : '重新检测 CLI'}</button>`)}
     <section class="panel ask-settings"><span class="command-mark">${icon('spark')}</span><div><strong>问 Agent Hub</strong><p translate="no">${esc(askModelName())}</p><small>仅影响问答，不更改团队模型。</small></div><button class="button button-secondary" data-action="ask-settings">${icon('settings')}问答模型</button></section>
-    <section class="settings-section"><div class="section-title"><div><div class="eyebrow">AGENT RUNTIMES</div><h3>本机 Agent 接入</h3></div><span class="section-caption">启动时检测 · CLI 版本与登录状态</span></div><div class="provider-grid">
+    <section class="settings-section"><div class="section-title"><div><h3>本机 Agent 接入</h3></div><span class="section-caption">启动时检测 · CLI 版本与登录状态</span></div><div class="provider-grid">
       ${toolCard('agy', 'Antigravity', 'Main Orchestrator', 'antigravity')}${toolCard('codex', 'Codex CLI', 'Worker', 'codex')}${toolCard('gemini', 'Gemini CLI', 'Worker', 'gemini')}${toolCard('grok', 'Grok Build CLI', 'Worker', 'grok')}${toolCard('opencode', 'OpenCode', 'Dispatcher', 'opencode')}${toolCard('claude', 'Claude Code', 'Reviewer', 'claude')}${toolCard('cursor', 'Cursor Agent CLI', 'Worker', 'cursor')}${toolCard('qoder_desktop', 'Qoder IDE', 'Worker', 'qoder')}${toolCard('zcode_desktop', 'ZCode IDE', 'Worker', 'zcode')}${toolCard('codebuddy', 'CodeBuddy CLI', 'Worker', 'workbuddy')}
       ${toolCard('gemini-web', 'Gemini Web', 'Reviewer', 'gemini-web')}
     </div></section>
-     <div class="settings-grid"><section class="panel settings-panel"><div class="panel-heading"><div><div class="eyebrow">LOW-COST ROUTING</div><h3>轻量模型池</h3></div><span class="model-pool-badge">DISPATCH / SUMMARY</span></div><p class="settings-copy">这些模型适合摘要、分类与派遣辅助。复杂规划和最终验收应分配给高能力 Agent。</p><div class="model-chip-list">${modelNames.map((name) => `<span class="model-chip">${icon('spark')}${name}</span>`).join('')}</div><div class="inline-notice warning model-hint"><span>!</span><div>OpenCode 会列出兼容模型；CodeBuddy 使用其 CLI 默认模型。可选择 OpenCode 模型 ID、填写自定义模型，或留空使用 CLI 默认模型。失败时可设备用模型。</div></div><button class="button button-secondary button-small" data-action="edit-agent" data-id="${esc(state.agents.find((agent) => agent.provider === 'opencode')?.id || '')}">配置 Dispatcher ${icon('arrow')}</button></section>
-      <section class="panel settings-panel"><div class="panel-heading"><div><div class="eyebrow">INTEGRATION NOTES</div><h3>连接器与权限</h3></div></div><div class="integration-list">${[
+     <div class="settings-grid"><section class="panel settings-panel"><div class="panel-heading"><div><h3>轻量模型池</h3></div><span class="model-pool-badge">${tr('Dispatch · summary','派遣 · 摘要')}</span></div><p class="settings-copy">这些模型适合摘要、分类与派遣辅助。复杂规划和最终验收应分配给高能力 Agent。</p><div class="model-chip-list">${modelNames.map((name) => `<span class="model-chip">${icon('spark')}${name}</span>`).join('')}</div><div class="inline-notice warning model-hint"><span>!</span><div>OpenCode 会列出兼容模型；CodeBuddy 使用其 CLI 默认模型。可选择 OpenCode 模型 ID、填写自定义模型，或留空使用 CLI 默认模型。失败时可设备用模型。</div></div><button class="button button-secondary button-small" data-action="edit-agent" data-id="${esc(state.agents.find((agent) => agent.provider === 'opencode')?.id || '')}">配置 Dispatcher ${icon('arrow')}</button></section>
+      <section class="panel settings-panel"><div class="panel-heading"><div><h3>连接器与权限</h3></div></div><div class="integration-list">${[
         ['github', 'GitHub CLI', state.github?.connected, state.github?.connected ? state.github.message : '运行 gh auth login 后复用本机登录'],
         ['gemini', 'Gemini CLI', tools.gemini?.authenticated, tools.gemini?.authenticated ? '已登录；首次启动时自动加入 Core Team。' : '未检测到可用登录；登录后重启服务自动接入。'],
         ['cc', 'CC Switch', tools.cc_switch?.available, '继续管理 Provider / MCP；Agent Hub 使用客户端当前 CLI 登录。'],
@@ -928,7 +1000,7 @@ function renderSettings() {
         ['copilot', 'GitHub Copilot', tools.copilot?.available, tools.copilot?.available ? '已检测到 Copilot CLI。' : '当前只有 VS Code 编辑器入口，未安装独立 Copilot CLI。'],
         ['qoder', 'Qoder · ZCode', tools.qoder_desktop?.available || tools.zcode_desktop?.available, '可从任务详情直接在对应桌面端打开隔离 Worktree。'],
       ].map(([provider, name, available, note]) => `<div><span class="integration-icon">${brand(provider, name)}</span><span><strong>${name}</strong><small>${esc(note)}</small></span><span class="integration-indicator ${available ? 'on' : ''}"></span></div>`).join('')}</div><div class="permission-note"><span>${icon('check')}</span><p>${tr('Each task has its own worktree. Automatic delivery opens a PR after review and merges it after your acceptance.', '每个任务使用独立工作区。自动交付在审核后创建 PR，在你验收后合并。')}</p></div></section></div>
-    <section class="panel limits-panel"><div><div class="eyebrow">DETERMINISTIC CORE</div><h3>运行边界</h3><p>本机并行数 <strong>${state.overview?.maxParallel || 2}</strong> · 单次超时 <strong>${numberLabel((state.health?.runTimeout || 1800000) / 60000)} 分钟</strong> · 自动重试上限 <strong>2 次</strong></p></div><div class="limit-tags"><span>SQLite 持久化</span><span>Issue 去重</span><span>循环交接上限 6 次</span><span>仅绑定 127.0.0.1</span></div></section>`;
+    <section class="panel limits-panel"><div><h3>运行边界</h3><p>本机并行数 <strong>${state.overview?.maxParallel || 2}</strong> · 单次超时 <strong>${numberLabel((state.health?.runTimeout || 1800000) / 60000)} 分钟</strong> · 自动重试上限 <strong>2 次</strong></p></div><div class="limit-tags"><span>SQLite 持久化</span><span>Issue 去重</span><span>循环交接上限 6 次</span><span>仅绑定 127.0.0.1</span></div></section>`;
 }
 
 function askModelName() {
@@ -1013,7 +1085,7 @@ function renderModal(type) {
   const project = selectedProject();
   const team = state.teams.find((item) => item.id === state.modal?.id);
   if (type === 'ask') {
-    root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><div class="eyebrow">ASK AGENT HUB</div><h2 id="modal-title">问答模型</h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>${askForm()}</section></div>`;
+    root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><h2 id="modal-title">问答模型</h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>${askForm()}</section></div>`;
     syncAskModel();
     translateDom(root);
     root.querySelector('select').focus();
@@ -1021,7 +1093,7 @@ function renderModal(type) {
   }
   const form = type === 'project' ? projectForm() : type === 'task' ? taskForm() : type === 'agent' ? agentForm() : type === 'team' ? teamForm() : type === 'edit-team' ? teamForm(team) : type === 'edit-project' ? projectForm(state.projects.find((item) => item.id === state.modal.id) || project) : type === 'edit-agent' ? agentForm(agentById(state.modal.id)) : '';
   const title = type === 'project' ? '连接本地项目' : type === 'edit-project' ? '项目设置' : type === 'task' ? '创建协作任务' : type === 'edit-agent' ? 'Agent 配置' : type === 'team' ? '创建 Agent Team' : type === 'edit-team' ? '团队成员与权限' : '添加 Agent 成员';
-   root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card team-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><div class="eyebrow">${type.startsWith('edit') ? 'CONFIGURATION' : 'AGENT HUB'}</div><h2 id="modal-title">${title}</h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>${form}</section></div>`;
+   root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card team-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-header"><div><h2 id="modal-title">${title}</h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>${form}</section></div>`;
     if (['project', 'edit-project'].includes(type)) {
      const current = state.projects.find(item => item.id === state.modal.id);
      root.querySelector('.modal-actions').insertAdjacentHTML('beforebegin', `
@@ -1060,10 +1132,13 @@ function taskForm() {
   return `<form id="task-form" class="modal-form">${state.projects.length ? `<label>所属项目<select id="task-project-select" name="project_id" required>${projectOptions}</select></label><label>任务标题<input name="title" placeholder="清楚地描述要交付什么" required maxlength="180" /></label><label>任务说明<textarea name="description" rows="5" placeholder="补充背景、验收条件和相关文件…"></textarea></label><div class="form-grid"><label>首位执行 Agent<select id="task-agent-select" name="agent_id" required ${agentOptions ? '' : 'disabled'}>${agentOptions || '<option value="">该团队还没有启用 CLI Agent</option>'}</select></label><label>优先级<select name="priority"><option value="normal">普通</option><option value="high">高</option><option value="urgent">紧急</option></select></label></div><label class="toggle-line dispatch-toggle"><input type="checkbox" name="start_now" checked /><span class="toggle-ui"></span><span>创建后立即放入持久化队列</span></label><div class="modal-footnote">开始执行会在项目中创建独立 Git Worktree。Agent 完成后，任务进入人工验收。</div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">取消</button><button type="submit" class="button button-primary" ${agentOptions ? '' : 'disabled'}>创建并派遣${icon('arrow')}</button></div>` : `${emptyState('folder', '还没有连接项目', '先添加一个 Git 仓库，再创建任务。', '连接项目', 'new-project')}<div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">关闭</button></div>`}</form>`;
 }
 
+// An older server ignores the parallel flag and would run the single-worker flow, so offer it only when the server reports support.
+const parallelReady = () => Boolean(state.overview?.parallel) || state.tasks.some(task => 'parallel' in task);
+
 function taskAgentOptions(project, members) {
   const enabled = members.filter(member => member.enabled);
   const first = enabled.find(member => member.role === 'Worker' && member.mode === 'cli');
-  return (project?.auto_pipeline ? '<option value="pipeline">团队流程</option>' : '') + enabled.map(member =>
+  return (project?.auto_pipeline ? '<option value="pipeline">团队流程</option>' + (parallelReady() ? '<option value="parallel">并行团队流程</option>' : '') : '') + enabled.map(member =>
     `<option value="${esc(member.agent_id)}" ${!project?.auto_pipeline && member === first ? 'selected' : ''}>${esc(teamDisplayName(member))} · ${esc(member.role)}${member.mode === 'manual' ? ' · 人工接力' : ''}</option>`).join('');
 }
 
@@ -1209,17 +1284,19 @@ function geminiHandoff(task, detail) {
     <button class="button button-primary">保存回复</button></form></section>`;
 }
 
-const stageNames = { plan: '规划', implement: '实施', qa: 'QA', review: '复核', approval: '人工验收' };
+const stageNames = { plan: '规划', part: '分工实施', implement: '实施', integrate: '合并集成', qa: 'QA', review: '复核', approval: '人工验收' };
 function workflowPath(task, team) {
-  if (!task.stage) return '';
+  if (!task.stage || task.parent_id) return '';
   const approved = task.status === 'completed';
-  const current = approved || task.status === 'awaiting_approval' || ['merge','close'].includes(task.delivery_state) ? 'approval' : task.stage;
-  const hasQA = task.stage === 'qa' || task.runs?.some(r => r.stage === 'qa') || (!approved && ['plan','implement'].includes(current)
+  const current = approved || task.status === 'awaiting_approval' || ['merge','close'].includes(task.delivery_state) ? 'approval' : task.status === 'waiting_parts' ? 'part' : task.stage;
+  const hasQA = task.stage === 'qa' || task.runs?.some(r => r.stage === 'qa') || (!approved && ['plan','part','implement','integrate'].includes(current)
     && ['QA','Reviewer'].every(role => team?.members.some(m => m.enabled && m.mode === 'cli' && m.role === role)));
-  const stages = Object.keys(stageNames).filter(stage => stage !== 'qa' || hasQA);
+  const split = task.wave > 0;
+  const stages = Object.keys(stageNames).filter(stage => stage === 'qa' ? hasQA : ['part','integrate'].includes(stage) ? split
+    : stage !== 'implement' || !split || current === 'implement');
   return `<div class="workflow-path">${stages.map((stage,i) => {
     const done = approved || i < stages.indexOf(current);
-    return `<span class="${done ? 'done' : stage === current ? 'current' : ''}">${done ? icon('check') : i+1}${stageNames[stage]}</span>`;
+    return `<span class="${done ? 'done' : stage === current ? 'current' : ''}">${done ? icon('check') : `<b>${i+1}</b>`}${stageNames[stage]}</span>`;
   }).join('')}${task.rework_limit || task.rework_count ? `<small>自动返工 ${task.rework_count}/${task.rework_limit}</small>` : ''}
   </div>`;
 }
@@ -1235,7 +1312,7 @@ function renderTaskModal(taskId) {
   const task = state.taskDetail?.id === taskId ? state.taskDetail : state.tasks.find((item) => item.id === taskId);
   const root = document.querySelector('#modal-root');
   if (!task) { root.innerHTML = ''; state.modalTaskId = null; return; }
-  const [status, tone] = getStatus(task.status);
+  const [status, tone] = taskStatus(task);
   const detail = state.taskDetail?.id === taskId ? state.taskDetail : null;
   const selectedAgent = agentById(task.agent_id);
   const web = selectedAgent?.provider === 'gemini-web';
@@ -1251,22 +1328,23 @@ function renderTaskModal(taskId) {
     ? { form: document.activeElement.form?.id, name: document.activeElement.name, value: document.activeElement.value,
       start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
     : null;
-  root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card task-detail-modal" role="dialog" aria-modal="true" aria-labelledby="task-title"><div class="modal-header"><div><div class="eyebrow">${task.source === 'github' ? `GITHUB ISSUE #${task.issue_number}` : 'TASK DETAIL'} · ${esc(task.project_name)}</div><h2 id="task-title" translate="no">${esc(task.title)}</h2><div class="detail-meta"><span class="status-badge ${tone}"><i></i>${status}</span><span>${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</span><span>${fullDate(task.updated_at)}</span></div></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>
-       <div class="detail-scroll">${workflowPath(task, taskTeam)}${deliveryInfo(task)}<div class="detail-description" ${task.description ? 'translate="no"' : ''}>${esc(task.description || '尚无任务说明。')}</div>${task.branch ? `<div class="branch-strip"><span>${icon('layers')}${esc(task.branch)}</span><span>${esc(task.worktree)}</span></div>` : ''}
+  root.classList.toggle('is-refresh', !!root.querySelector('.task-detail-modal'));
+  root.innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card task-detail-modal" role="dialog" aria-modal="true" aria-labelledby="task-title"><div class="modal-header"><div>${task.parent_id ? `<button class="text-button parent-link" data-action="task-detail" data-id="${esc(task.parent_id)}">${tr('Back to parent task','返回主任务')}</button>` : ''}<div class="eyebrow">${task.source === 'github' ? `Issue #${task.issue_number}` : tr('Task','任务')} · ${esc(task.project_name)}</div><h2 id="task-title" translate="no">${esc(task.title)}</h2><div class="detail-meta"><span class="status-badge ${tone}"><i></i>${status}</span><span>${esc(teamDisplayName({name:task.agent_name}) || '待分配')}</span><span>${fullDate(task.updated_at)}</span></div></div><button class="icon-button" data-action="close-modal" aria-label="关闭">${icon('close')}</button></div>
+       <div class="detail-scroll">${workflowPath(task, taskTeam)}${deliveryInfo(task)}<div class="detail-description" ${task.description ? 'translate="no"' : ''}>${esc(task.description || '尚无任务说明。')}</div>${partsSection(task)}${task.branch ? `<div class="branch-strip"><span>${icon('layers')}${esc(task.branch)}</span><span>${esc(task.worktree)}</span></div>` : ''}
        ${web ? geminiHandoff(task, detail) : ''}
       <div class="detail-section-title"><strong>协作消息</strong><span>${detail?.messages?.length ?? '—'} 条</span></div><div class="detail-messages">${(detail?.messages || []).map((message) => `<div class="message-bubble ${message.sender === 'Human Owner' ? 'human' : ''}"><span><b>${esc(message.sender)}</b><small>${dateLabel(message.created_at)}</small></span><p>${esc(message.body)}</p></div>`).join('') || '<div class="empty-inline">任务消息会保存在本地，交接时自动进入 Agent 上下文。</div>'}</div>
       <form id="message-form" class="message-form"><input name="body" placeholder="给 Agent 留言或补充交接要求…" /><button class="button button-secondary button-small">发送</button></form>
        ${web && !detail?.runs?.length ? '' : `<div class="detail-section-title"><strong>运行日志</strong><span>${detail?.runs?.length || 0} 次运行</span></div>${runHistory(detail?.runs) || `<pre class="run-log">${esc(readableRunLog())}</pre>`}`}
       ${detail?.events?.length ? `<div class="detail-section-title"><strong>任务审计</strong><span>${detail.events.length} 条</span></div><div class="detail-event-list">${detail.events.slice(0, 8).map((event) => `<div><i></i><span><b>${esc(event.actor)}</b> ${esc(event.detail)}</span><time>${dateLabel(event.created_at)}</time></div>`).join('')}</div>` : ''}</div>
-      <div class="detail-actions">${manualAgent && !task.worktree ? `<button class="button button-primary" data-action="prepare-task" data-id="${esc(task.id)}">${icon('layers')}准备隔离 Worktree</button>` : ''}${manualAgent && task.worktree && selectedAgent?.provider === 'antigravity' ? `<button class="button button-primary" data-action="open-antigravity" data-id="${esc(task.id)}">${icon('external')}在 Antigravity IDE 打开</button>` : ''}${manualAgent && task.worktree && selectedAgent?.provider === 'cursor' ? `<button class="button button-primary" data-action="open-cursor" data-id="${esc(task.id)}">${icon('external')}在 Cursor 打开</button>` : ''}${manualAgent && task.worktree && ['qoder', 'zcode'].includes(selectedAgent?.provider) ? `<button class="button button-primary" data-action="open-editor" data-provider="${esc(selectedAgent.provider)}" data-id="${esc(task.id)}">${icon('external')}在 ${selectedAgent.provider === 'qoder' ? 'Qoder' : 'ZCode'} 打开</button>` : ''}${manualAgent && task.worktree && !['antigravity', 'cursor', 'qoder', 'zcode'].includes(selectedAgent?.provider) ? `<button class="button button-primary" data-action="open-folder" data-id="${esc(task.id)}">${icon('folder')}在文件管理器打开</button>` : ''}${canRun ? `<button class="button button-primary" data-action="run-task" data-id="${esc(task.id)}">${icon('play')}${task.status === 'failed' ? '重试任务' : '派遣 Agent'}</button>` : ''}${task.status === 'running' ? `<button class="button button-secondary" data-action="pause-task" data-id="${esc(task.id)}">${icon('pause')}暂停</button><button class="button button-quiet danger-text" data-action="cancel-task" data-id="${esc(task.id)}">取消任务</button>` : ''}${['queued', 'failed', 'paused', 'draft'].includes(task.status) ? `<button class="button button-quiet danger-text" data-action="cancel-task" data-id="${esc(task.id)}">取消</button>` : ''}
-      ${taskProject?.auto_pipeline && canRun && ['draft','failed','changes_requested'].includes(task.status) ? `<button class="button button-secondary" data-action="run-pipeline" data-id="${esc(task.id)}">运行团队流程</button>` : ''}
+      <div class="detail-actions">${manualAgent && !task.worktree ? `<button class="button button-primary" data-action="prepare-task" data-id="${esc(task.id)}">${icon('layers')}准备隔离 Worktree</button>` : ''}${manualAgent && task.worktree && selectedAgent?.provider === 'antigravity' ? `<button class="button button-primary" data-action="open-antigravity" data-id="${esc(task.id)}">${icon('external')}在 Antigravity IDE 打开</button>` : ''}${manualAgent && task.worktree && selectedAgent?.provider === 'cursor' ? `<button class="button button-primary" data-action="open-cursor" data-id="${esc(task.id)}">${icon('external')}在 Cursor 打开</button>` : ''}${manualAgent && task.worktree && ['qoder', 'zcode'].includes(selectedAgent?.provider) ? `<button class="button button-primary" data-action="open-editor" data-provider="${esc(selectedAgent.provider)}" data-id="${esc(task.id)}">${icon('external')}在 ${selectedAgent.provider === 'qoder' ? 'Qoder' : 'ZCode'} 打开</button>` : ''}${manualAgent && task.worktree && !['antigravity', 'cursor', 'qoder', 'zcode'].includes(selectedAgent?.provider) ? `<button class="button button-primary" data-action="open-folder" data-id="${esc(task.id)}">${icon('folder')}在文件管理器打开</button>` : ''}${canRun ? `<button class="button button-primary" data-action="run-task" data-id="${esc(task.id)}">${icon('play')}${task.status === 'failed' ? '重试任务' : '派遣 Agent'}</button>` : ''}${task.status === 'running' ? `<button class="button button-secondary" data-action="pause-task" data-id="${esc(task.id)}">${icon('pause')}暂停</button><button class="button button-quiet danger-text" data-action="cancel-task" data-id="${esc(task.id)}">取消任务</button>` : ''}${['queued', 'failed', 'paused', 'draft', 'waiting_parts'].includes(task.status) ? `<button class="button button-quiet danger-text" data-action="cancel-task" data-id="${esc(task.id)}">取消</button>` : ''}
+      ${taskProject?.auto_pipeline && canRun && !task.parent_id && ['draft','failed','changes_requested'].includes(task.status) ? `<button class="button button-secondary" data-action="run-pipeline" data-id="${esc(task.id)}">运行团队流程</button>${parallelReady() ? `<button class="button button-secondary" data-action="run-parallel" data-id="${esc(task.id)}">运行并行团队流程</button>` : ''}` : ''}
       ${task.status === 'awaiting_review' && reviewers.length ? `<select class="select-control reviewer-select" id="review-agent-${esc(task.id)}">${reviewers.map((agent) => `<option value="${esc(agent.agent_id || agent.id)}">${esc(agent.name)}</option>`).join('')}</select><button class="button button-secondary" data-action="review-task" data-id="${esc(task.id)}">请求独立审计</button>` : ''}
       ${!task.delivery_state && ['awaiting_review','awaiting_approval','completed'].includes(task.status) && task.source === 'github' ? `<button class="button button-secondary" data-action="publish-task" data-id="${esc(task.id)}">申请发布评论</button>` : ''}
       ${task.branch && selectedAgent?.provider === 'antigravity' && !manualAgent ? `<button class="button button-quiet" data-action="open-antigravity" data-id="${esc(task.id)}">在 Antigravity IDE 打开</button>` : ''}
       ${task.branch ? `<button class="button button-secondary" data-action="task-git" data-id="${esc(task.id)}">${icon('branch')}${tr('Git changes','Git 变更')}</button>` : ''}
       ${task.pr_url ? `<a class="button button-secondary" href="${esc(task.pr_url)}" target="_blank" rel="noreferrer">${tr('Open PR','查看 PR')}${icon('external')}</a>` : ''}
-      ${!task.delivery_state && task.branch && task.github_repo && ['awaiting_review','awaiting_approval','completed'].includes(task.status) ? `<button class="button button-secondary" data-action="create-pr" data-id="${esc(task.id)}">${icon('github')}${task.pr_url ? tr('Update PR','更新 PR') : tr('Commit, push & create PR','提交、推送并创建 PR')}</button>` : ''}
-      ${!task.delivery_state && !['completed','cancelled','running'].includes(task.status) ? `<button class="button button-quiet" data-action="reassign-task" data-id="${esc(task.id)}">重新分配</button>` : ''}
+      ${!task.parent_id && !task.delivery_state && task.branch && task.github_repo && ['awaiting_review','awaiting_approval','completed'].includes(task.status) ? `<button class="button button-secondary" data-action="create-pr" data-id="${esc(task.id)}">${icon('github')}${task.pr_url ? tr('Update PR','更新 PR') : tr('Commit, push & create PR','提交、推送并创建 PR')}</button>` : ''}
+      ${!task.delivery_state && !['completed','cancelled','running','waiting_parts'].includes(task.status) ? `<button class="button button-quiet" data-action="reassign-task" data-id="${esc(task.id)}">重新分配</button>` : ''}
       ${task.status==='delivery_failed'?`<button class="button button-primary" data-action="retry-delivery" data-id="${esc(task.id)}">${tr('Retry delivery','重试交付')}</button>`:''}
       ${task.status==='delivery_failed' && task.delivery_state!=='close' && task.delivery_tree?`<button class="button button-secondary" data-action="revise-delivery" data-id="${esc(task.id)}">${tr('Send back to worker','退回返工')}</button>`:''}
       ${task.status==='completed' && !task.delivery_state && task.pr_url?`<button class="button button-primary" data-action="finish-delivery" data-id="${esc(task.id)}">${task.issue_number?tr(`Merge & close #${task.issue_number}`,`合并并关闭 #${task.issue_number}`):tr('Merge PR','合并 PR')}</button>`:''}
@@ -1333,8 +1411,8 @@ function syncTaskDispatchMode() {
   const submitButton = document.querySelector('#task-form button[type="submit"]');
   if (!start || !startLabel || !submitButton) return;
   const web = selected?.provider === 'gemini-web';
-  document.querySelector('#task-form .modal-footnote').textContent = translateText(agentId === 'pipeline' ? '按团队流程执行文件变更，最终由你验收。' : web ? '仅支持手动转发。打开任务详情，复制说明到 Gemini Web，再粘贴回复。' : '开始执行会在项目中创建独立 Git Worktree。Agent 完成后，任务进入人工验收。');
-  if (agentId==='pipeline' && state.projects.find(p=>p.id===state.newTaskProjectId)?.auto_delivery) {
+  document.querySelector('#task-form .modal-footnote').textContent = translateText(agentId === 'pipeline' ? '按团队流程执行文件变更，最终由你验收。' : agentId === 'parallel' ? '主控拆分任务，多个成员同时开发，合并后再审核，最终由你验收。' : web ? '仅支持手动转发。打开任务详情，复制说明到 Gemini Web，再粘贴回复。' : '开始执行会在项目中创建独立 Git Worktree。Agent 完成后，任务进入人工验收。');
+  if (['pipeline','parallel'].includes(agentId) && state.projects.find(p=>p.id===state.newTaskProjectId)?.auto_delivery) {
     document.querySelector('#task-form .modal-footnote').textContent=tr('Your team will review the changes and open a PR automatically. Accept to merge, or send it back for revision.', '团队将自动审核变更、提交并创建 PR。你只需要验收合并，或退回返工。');
   }
   if (selected?.mode === 'manual') {
@@ -1347,7 +1425,7 @@ function syncTaskDispatchMode() {
     start.disabled = false;
     if (wasDisabled) start.checked = true;
     startLabel.textContent = translateText('创建后立即放入持久化队列');
-    submitButton.innerHTML = `${translateText(!start.checked ? '保存草稿' : agentId === 'pipeline' ? '执行团队流程' : '创建并派遣')}${icon('arrow')}`;
+    submitButton.innerHTML = `${translateText(!start.checked ? '保存草稿' : ['pipeline','parallel'].includes(agentId) ? '执行团队流程' : '创建并派遣')}${icon('arrow')}`;
   }
 }
 
@@ -1481,8 +1559,8 @@ async function act(action, id = '', element = null) {
       catch { brief.select(); toast('请手动复制选中的说明。'); }
       return;
     }
-    if (action === 'run-task' || action === 'run-pipeline') {
-      await request(`/api/tasks/${encodeURIComponent(id)}/run`, { method: 'POST', body: { pipeline: action === 'run-pipeline' } });
+    if (['run-task','run-pipeline','run-parallel'].includes(action)) {
+      await request(`/api/tasks/${encodeURIComponent(id)}/run`, { method: 'POST', body: { pipeline: action !== 'run-task', parallel: action === 'run-parallel' } });
       toast('任务已进入持久化队列', 'success'); await loadAll({ render: false }); state.modalTaskId = id; await loadTaskDetail(id, false); renderApp(); return;
     }
     if (action === 'prepare-task') {
@@ -1569,7 +1647,10 @@ async function act(action, id = '', element = null) {
     }
     if (action === 'quick-query') return askConsole(element.textContent, element.dataset.query);
     if (action === 'ask-retry') return askConsole(ask.turns[id].question, ask.turns[id].quick);
-    if (action === 'toggle-sidebar') { document.body.classList.toggle('sidebar-compact'); return; }
+    if (action === 'toggle-sidebar') {
+      localStorage.setItem('agent-hub-sidebar', document.body.classList.toggle('sidebar-compact') ? 'compact' : '');
+      renderSidebar(); translateDom(document.querySelector('#sidebar')); return;
+    }
   } catch (error) { toast(error.message, 'error'); }
 }
 
@@ -1580,7 +1661,7 @@ function openReassignModal(taskId) {
   const candidates = team?.members || state.agents.map((agent) => ({ ...agent, agent_id: agent.id, role: agent.role }));
   state.modalTaskId = null;
   state.modal = { type: 'reassign', id: taskId };
-  document.querySelector('#modal-root').innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card narrow-modal"><div class="modal-header"><div><div class="eyebrow">TASK ROUTING</div><h2>重新分配任务</h2></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="reassign-form" class="modal-form"><input type="hidden" name="task_id" value="${esc(taskId)}" /><p class="modal-summary">${esc(task?.title || '')}</p><label>选择下一位 Agent<select name="agent_id">${candidates.filter((agent) => agent.enabled).map((agent) => `<option value="${esc(agent.agent_id)}" ${agent.agent_id === task?.agent_id ? 'selected' : ''}>${esc(agent.name)} · ${esc(agent.role)}${agent.mode === 'manual' ? ' · 人工接力' : ''}</option>`).join('')}</select></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">取消</button><button class="button button-primary">保存分配</button></div></form></section></div>`;
+  document.querySelector('#modal-root').innerHTML = `<div class="modal-backdrop" data-action="close-modal"><section class="modal-card narrow-modal"><div class="modal-header"><div><h2>重新分配任务</h2></div><button class="icon-button" data-action="close-modal">${icon('close')}</button></div><form id="reassign-form" class="modal-form"><input type="hidden" name="task_id" value="${esc(taskId)}" /><p class="modal-summary">${esc(task?.title || '')}</p><label>选择下一位 Agent<select name="agent_id">${candidates.filter((agent) => agent.enabled).map((agent) => `<option value="${esc(agent.agent_id)}" ${agent.agent_id === task?.agent_id ? 'selected' : ''}>${esc(agent.name)} · ${esc(agent.role)}${agent.mode === 'manual' ? ' · 人工接力' : ''}</option>`).join('')}</select></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">取消</button><button class="button button-primary">保存分配</button></div></form></section></div>`;
   translateDom(document.querySelector('#modal-root'));
 }
 
@@ -1670,7 +1751,7 @@ async function submit(event) {
     }
     if (formId === 'task-form') {
       const task = await request('/api/tasks', { method: 'POST', body: {
-        project_id: data.get('project_id'), title: data.get('title'), description: data.get('description'), agent_id: data.get('agent_id'), pipeline: data.get('agent_id') === 'pipeline', priority: data.get('priority'), status: data.has('start_now') ? 'queued' : 'draft',
+        project_id: data.get('project_id'), title: data.get('title'), description: data.get('description'), agent_id: data.get('agent_id'), pipeline: ['pipeline','parallel'].includes(data.get('agent_id')), parallel: data.get('agent_id') === 'parallel', priority: data.get('priority'), status: data.has('start_now') ? 'queued' : 'draft',
       } });
       if (state.projectId !== task.project_id) resetAsk(null);
       state.modal = null; state.projectId = task.project_id; state.selectedTeamId = selectedProject()?.team_id || '';
@@ -1851,6 +1932,7 @@ for (const name of ['task.updated', 'project.updated', 'agent.updated', 'team.up
 }
 
 async function boot() {
+  document.body.classList.toggle('sidebar-compact', localStorage.getItem('agent-hub-sidebar') === 'compact');
   await Promise.all([loadAll(), request('/api/ask/settings').then(settings => { state.ask.settings = settings; }).catch(error => toast(error.message,'error'))]);
   renderCommandDock();
   try { state.health = await request('/api/health'); renderApp(); }
