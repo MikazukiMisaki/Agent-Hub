@@ -1,42 +1,13 @@
 /* Workspace navigation and the persistent Ask composer. */
-.overview-heading, .focus-top, .scope-heading, .focus-footer, .focus-team, .focus-team > span, .focus-footer button, .focus-label { display: flex; align-items: center; }
-.overview-heading, .focus-top, .scope-heading { justify-content: space-between; gap: 14px; }
-.overview-heading { margin-bottom: 18px; }
-.overview-heading h1, .project-focus h2 { margin: 0; font: 650 clamp(20px, 2.2vw, 28px)/1.2 'Segoe UI', sans-serif; letter-spacing: -.65px; }
-.project-focus { color: #f9faff; background: radial-gradient(ellipse at 98% 20%, #414987 0, transparent 51%), linear-gradient(118deg,#192039,#242c55); border-radius: 17px; padding: 20px 24px 0; box-shadow: var(--shadow); }
-.focus-label { gap: 8px; color: #b9c5f9; font-size: 10.5px; font-weight: 600; letter-spacing: 1.6px; }
-.focus-label .pulse-dot { background: #75e0ba; }
-.project-focus h2 { margin: 8px 0 12px; overflow-wrap: anywhere; }
-.project-focus button { cursor: pointer; border: 0; color: #d7dfff; background: none; padding: 0; gap: 8px; font-size: 13px; font-weight: 500; }
-.project-focus button:hover { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
-.project-focus .icon { width: 16px; height: 16px; }
 .focus-team { flex-wrap: wrap; }
 .focus-brand { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 50%; background: #fff; border: 2px solid #252d4f; color: #252d4f; }
 .focus-brand + .focus-brand { margin-left: -4px; }
 .focus-brand .brand-icon { width: 16px; height: 16px; filter: none !important; }
-.focus-chart { display: grid; align-content: center; justify-items: center; position: relative; flex: none; width: 102px; height: 102px; border-radius: 50%; background: conic-gradient(#83e5cc var(--completion), #ffffff20 0); }
-.focus-chart::before { content: ''; position: absolute; inset: 6px; border-radius: 50%; background: #303967; }
-.focus-chart strong, .focus-chart small { z-index: 1; }
-.focus-chart strong { font-size: 22px; }
-.focus-chart small { font-size: 11px; color: #cfdaff; }
-.focus-footer { gap: 10px 24px; flex-wrap: wrap; border-top: 1px solid #ffffff21; margin-top: 16px; padding-block: 13px; }
-.focus-footer button:last-child { margin-left: auto; }
-.scope-heading { margin: 22px 0 10px; font-weight: 600; }
-.scope-heading small { font-weight: 400; color: var(--muted); }
-.app-shell .metric-grid { margin-top: 0; }
-.metric-card { cursor: pointer; text-align: left; min-height: 108px; padding: 14px; }
-.metric-card:hover { border-color: var(--blue); }
-.metric-card > strong { margin-top: 3px; }
-.app-shell .metric-card > small { font-size: 12px; }
-.app-shell .metric-card-top { color: var(--text-soft); }
 .app-shell .panel-heading .text-button { font-size: 13px; }
 .agent-mini-list, .approval-preview-list { grid-template-columns: minmax(0, 1fr); }
 .agent-mini, .approval-preview { min-width: 0; }
 .app-shell .agent-mini-copy strong, .app-shell .approval-preview strong { font-size: 14px; }
 .app-shell .agent-mini-copy small, .app-shell .approval-preview small, .app-shell .agent-availability { font-size: 12px; }
-.metric-card { display: flex; align-items: flex-start; flex-direction: column; }
-.metric-card .metric-card-top { min-height: 34px; width: 100%; gap: 5px; }
-.metric-card .metric-icon { flex: none; }
 .app-shell .task-main strong { font-size: 14px; }
 .app-shell .task-row { min-width: 0; }
 /* Leave room for the sticky Ask composer when focusing or revealing a task. */
@@ -50,7 +21,7 @@
 .app-shell .kanban-board { grid-template-columns: repeat(4,minmax(0,1fr)); }
 .app-shell .kanban-card .task-card-tags { flex-wrap: wrap; gap: 5px; }
 .app-shell .filter-strip .select-control { min-width: 0; max-width: min(100%,270px); }
-.app-shell .approval-body { font: 13px/1.65 'Segoe UI',sans-serif; }
+.app-shell .approval-body { font: 13px/1.65 var(--sans); }
 .app-shell .approval-card-actions { flex-wrap: wrap; }
 .workflow-path { margin: 0 0 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
 .workflow-path > span { display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; border-radius: 8px; background: var(--panel-soft); color: var(--muted); }
@@ -63,19 +34,7 @@
 }
 @media (max-width: 680px) {
   .app-shell .kanban-board { grid-template-columns: 1fr; }
-  .overview-heading h1 { font-size: 18px; }
-  .project-focus { padding: 16px 14px 0; }
-  .focus-chart { width: 78px; height: 78px; }
-  .focus-chart strong { font-size: 17px; }
-  .focus-chart small { font-size: 10px; }
-  .focus-footer { gap: 12px; }
-  .focus-footer button:last-child { margin-left: 0; }
-  .app-shell .metric-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .overview-heading, .focus-top { flex-wrap: wrap; }
-  .focus-top { display: grid; grid-template-columns: minmax(0,1fr) auto; }
-  .project-focus h2 { font-size: 17px; }
   .focus-team { font-size: 12px; }
-  .app-shell .overview-heading .button { font-size: 13px; }
   .app-shell .panel-heading h3 { font-size: 14px; }
   .app-shell .panel-heading { gap: 8px; flex-wrap: wrap; }
   .app-shell .task-row { grid-template-columns: 4px minmax(0,1fr) auto 12px; }
@@ -89,7 +48,6 @@
 .top-project select { cursor: pointer; min-width: 0; width: 100%; color: var(--text-soft); background: transparent; border: 0; text-overflow: ellipsis; }
 .top-project option { background: var(--panel); }
 .app-shell .eyebrow, .app-shell .nav-caption { font-size: 11px; letter-spacing: 1.4px; }
-.app-shell .page-heading p, .app-shell .metric-card-top, .app-shell .metric-card > small, .app-shell .task-main small, .app-shell .task-owner, .app-shell .row-time { font-size: 13px; }
 .app-shell .page-heading { margin-bottom: 20px; }
 .app-shell .task-owner span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .app-shell .status-badge { font-size: 12px; }
@@ -113,7 +71,7 @@
 .command-form:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft); }
 .command-form textarea { flex: 1; min-width: 0; color: var(--text); outline: 0; border: 0; background: none; resize: none; field-sizing: content; font-size: 14px; line-height: 21px; max-height: 105px; min-height: 24px; }
 .command-form textarea::placeholder { color: var(--muted); }
-.command-form kbd { font: 11px 'Segoe UI', sans-serif; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
+.command-form kbd { font: 11px var(--sans); color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
 .command-form button { width: 33px; height: 33px; flex: none; background: #526cde; }
 .command-form button[data-action=ask-stop] .icon { transform: none; }
 .ask-panel { position: absolute; right: clamp(10px, 3vw, 38px); bottom: calc(100% + 6px); width: min(650px, calc(100% - 38px)); display: flex; flex-direction: column; max-height: min(580px, calc(100dvh - 215px)); border: 1px solid var(--line-strong); box-shadow: 0 16px 56px #18213b24, var(--shadow); background: var(--panel); border-radius: 18px; overflow: hidden; }
