@@ -68,10 +68,41 @@ export function parsePlan(text, workers) {
   return { waves, contract: lines.filter((_, index) => !planBlocks.some(block => index >= block.start && index <= block.end)).join('\n').trim() };
 }
 
+// Cursor still takes the prompt on the command line, which Windows limits to 32,767 characters.
+const FILE_LIST_LIMIT = 20_000;
+
+// Group files by folder so the plan covers the whole repository. When that is still too long,
+// shorten the longest folders first, then fold deep folders into their parents. Counts stay exact.
+export function describeFiles(files, limit = FILE_LIST_LIMIT) {
+  const render = (depth, names) => {
+    const folders = new Map();
+    for (const file of files) {
+      const parts = file.split('/');
+      const folder = parts.slice(0, Math.min(depth, parts.length - 1)).join('/');
+      if (!folders.has(folder)) folders.set(folder, []);
+      folders.get(folder).push(parts.slice(folder ? folder.split('/').length : 0).join('/'));
+    }
+    return [...folders].map(([folder, list]) => {
+      const more = list.length - names;
+      const shown = list.slice(0, names).join(', ');
+      return `${folder ? `${folder}/` : './'} (${list.length}): ${shown}${more > 0 ? `${shown ? ', ' : ''}[${more} more not listed]` : ''}`;
+    }).join('\n');
+  };
+  let text = render(Infinity, Infinity);
+  for (const names of [200, 100, 50, 25, 10, 3, 0]) {
+    if (text.length <= limit) return text;
+    text = render(Infinity, names);
+  }
+  for (let depth = 6; text.length > limit && depth >= 0; depth--) text = render(depth, 0);
+  return text;
+}
+
 export async function planningContext(cwd, workers) {
-  const files = (await git(cwd, ['ls-files'])).split('\n').filter(Boolean);
+  // -z keeps names outside ASCII readable. Git escapes them otherwise.
+  const files = (await git(cwd, ['ls-files', '-z'])).split('\0').filter(Boolean);
+  const list = describeFiles(files);
   return `\n\nWorkers available (use these exact names): ${workers.map(worker => `${worker.name} [${worker.provider}]`).join(', ')}
-Files in the repository (${files.length}):\n${files.slice(0, 400).join('\n')}${files.length > 400 ? '\n[List truncated]' : ''}`;
+Files in the repository (${files.length}), grouped by folder:\n${list}${list.includes(' more not listed]') ? '\nSome names are left out. Look inside those folders before you assign paths in them.' : ''}`;
 }
 
 // Runs inside the transaction that records the finished plan.

@@ -12,7 +12,7 @@ process.env.AGENT_HUB_RETRY_DELAY_MS = '50';
 const { db } = await import('../server/db.mjs');
 const engine = await import('../server/engine.mjs');
 const { commandSpec, finalMessage } = await import('../server/adapters.mjs');
-const { parsePlan } = await import('../server/parallel.mjs');
+const { describeFiles, parsePlan, planningContext } = await import('../server/parallel.mjs');
 const { fitSections, splitDiff } = await import('../server/evidence.mjs');
 const { nextStep } = await import('../server/pipeline.mjs');
 const { orphanTree, stopOrphans } = await import('../server/orphans.mjs');
@@ -140,6 +140,30 @@ test('plans must use separate paths in a wave and may decline to split', () => {
   const mixed = parsePlan(`${contract}\n${plan([[part('one', 'src')]]).replace('Notes\n', '')}\nDone`, workers);
   assert.equal(mixed.waves[0][0].title, 'one');
   assert.equal(mixed.contract, `${contract}\nDone`);
+});
+
+test('the planner sees every folder of a large repository', async () => {
+  const many = (folder, count) => Array.from({ length: count }, (_, index) => `${folder}/file-${index}.py`);
+  const files = ['README.md', ...many('docs', 420), ...many('src/app', 160), ...many('tests', 130)];
+  const all = describeFiles(files);
+  for (const name of ['./ (1): README.md', 'docs/ (420)', 'src/app/ (160)', 'tests/ (130)', 'file-419.py']) assert.ok(all.includes(name), name);
+  assert.doesNotMatch(all, /not listed/);
+  const short = describeFiles(files, 3000);
+  assert.ok(short.length <= 3000);
+  for (const name of ['docs/ (420)', 'src/app/ (160)', 'tests/ (130)', 'more not listed']) assert.ok(short.includes(name), name);
+  const deep = describeFiles(Array.from({ length: 5000 }, (_, index) => `packages/p${index}/src/index.js`), 3000);
+  assert.ok(deep.length <= 3000);
+  assert.ok(deep.includes('packages/ (5000)'));
+
+  const large = path.join(root, 'large');
+  mkdirSync(path.join(large, 'src'), { recursive: true });
+  for (let index = 0; index < 401; index++) writeFileSync(path.join(large, `a${index}.txt`), '');
+  writeFileSync(path.join(large, 'src', '卡牌.py'), '');
+  await runCommand('git', ['init', '-q'], { cwd: large });
+  await runCommand('git', ['add', '-A'], { cwd: large });
+  const context = await planningContext(large, [{ name: 'A', provider: 'codex' }]);
+  assert.match(context, /repository \(402\)/);
+  assert.ok(context.includes('src/ (1): 卡牌.py'));
 });
 
 test('a transient failure is retried once, a permanent failure is not', async () => {
