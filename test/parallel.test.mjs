@@ -142,6 +142,51 @@ test('plans must use separate paths in a wave and may decline to split', () => {
   assert.equal(mixed.contract, `${contract}\nDone`);
 });
 
+test('parts that need a terminal only go to workers that have one', async () => {
+  const workers = [{ id: 'g', name: 'Grok', provider: 'grok' }, { id: 'c', name: 'Codex', provider: 'codex' }];
+  const plan = (...parts) => `\`\`\`json\n${JSON.stringify({ waves: [parts.map((part, index) => ({ title: `p${index}`, files: [`dir${index}`], instructions: 'x', ...part }))] })}\n\`\`\``;
+  assert.throws(() => parsePlan(plan({ worker: 'Grok', terminal: true }), workers), error => error.code === 'UNCLEAR_PLAN' && /Choose Codex/.test(error.message));
+  assert.throws(() => parsePlan(plan({ terminal: true }), [workers[0]]), /no worker has one/);
+  const parts = parsePlan(plan({ terminal: true }, { worker: 'Grok' }, { worker: 'Codex', terminal: true }), workers).waves[0];
+  assert.deepEqual(parts.map(part => [part.worker.id, part.terminal]), [['c', true], ['g', false], ['c', true]]);
+  const context = await planningContext(await repository('abilities'), workers);
+  assert.match(context, /Grok \[grok, no terminal/);
+  assert.match(context, /Codex \[codex, can run commands\]/);
+});
+
+test('another worker finishes the integration when the first one fails', async () => {
+  const script = path.join(root, 'standin.cjs');
+  const seen = path.join(root, 'standin.jsonl');
+  writeFileSync(script, `const fs = require('node:fs');
+    const prompt = fs.readFileSync(0, 'utf8');
+    const who = process.argv[process.argv.indexOf('--model') + 1];
+    const say = result => console.log(JSON.stringify({ type: 'result', result }));
+    if (prompt.includes('Plan this for several workers')) say('Contract\\n\`\`\`json\\n' + JSON.stringify({ waves: [[{ title: 'only', worker: 'spare', files: ['src'], instructions: 'Build it' }]] }) + '\\n\`\`\`');
+    else if (prompt.includes('Build your part now')) { fs.mkdirSync('src'); fs.writeFileSync('src/a.js', 'a\\n'); say('Built'); }
+    else if (prompt.includes('Several workers built parts')) {
+      fs.appendFileSync(${JSON.stringify(seen)}, JSON.stringify({ who, told: prompt.includes('could not finish this stage') }) + '\\n');
+      if (who !== 'spare') { console.error('quota exhausted'); process.exit(1); }
+      say('Integrated');
+    } else say('VERDICT: PASS');`);
+  const cli = path.join(root, process.platform === 'win32' ? 'standin.cmd' : 'standin');
+  writeFileSync(cli, process.platform === 'win32' ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+  chmodSync(cli, 0o755);
+  const start = async (name, rows) => {
+    const team = makeTeam(name, [[`lead ${name}`, 'claude', 'Main Orchestrator', cli], ...rows.map(([label, role]) => [`${label} ${name}`, 'claude', role, cli]), [`check ${name}`, 'claude', 'Reviewer', cli]]);
+    const project = await engine.createProject({ name, path: await repository(name), team_id: team.id, auto_pipeline: true });
+    const task = engine.createTask({ title: name, project_id: project.id, parallel: true, status: 'queued' });
+    return settle(task.id, ['awaiting_approval', 'failed', 'changes_requested']);
+  };
+  const finished = await start('standin-ok', [['empty', 'Worker'], ['spare', 'Developer']]);
+  assert.equal(finished.status, 'awaiting_approval', JSON.stringify(finished.events.slice(0, 4)));
+  assert.deepEqual(readFileSync(seen, 'utf8').trim().split('\n').map(JSON.parse), [{ who: 'empty', told: false }, { who: 'spare', told: true }]);
+  assert.equal(finished.events.filter(event => event.type === 'task_reassigned').length, 1);
+  // Every worker gets one turn, then the task stops for the owner.
+  const stopped = await start('standin-none', [['empty', 'Worker'], ['drained', 'Developer']]);
+  assert.equal(stopped.status, 'failed');
+  assert.equal(stopped.runs.filter(run => run.stage === 'integrate').length, 2);
+});
+
 test('the planner sees every folder of a large repository', async () => {
   const many = (folder, count) => Array.from({ length: count }, (_, index) => `${folder}/file-${index}.py`);
   const files = ['README.md', ...many('docs', 420), ...many('src/app', 160), ...many('tests', 130)];
