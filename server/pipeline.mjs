@@ -5,6 +5,11 @@ export function reworkLimit(value = 0) {
   return value;
 }
 
+// Hub runs these CLIs without an approval for shell commands, so they can only edit files.
+// Manual agents never run a part.
+const NO_TERMINAL = new Set(['claude', 'gemini', 'grok', 'workbuddy']);
+export const hasTerminal = agent => !NO_TERMINAL.has(agent.provider);
+
 // Only machine-requested revisions consume the automatic revision budget.
 export function nextStep({ stage, text, hasQA, reworks, limit }) {
   if (stage === 'plan') return { next: 'implement' };
@@ -18,6 +23,17 @@ export function nextStep({ stage, text, hasQA, reworks, limit }) {
     return reworks < reworkLimit(limit) ? { next: 'implement', revise: true } : { hold: true };
   }
   return stage === 'qa' ? { next: 'review' } : { approval: true };
+}
+
+// Pick another worker for a failed stage. Null means every suitable worker has failed it already.
+export function substitute(team, taskId, stage, agentId, terminal = false) {
+  const failed = new Set(db.prepare(`SELECT agent_id FROM runs WHERE task_id=? AND stage=? AND status='failed'
+    AND agent_id NOT IN (SELECT agent_id FROM runs WHERE task_id=? AND stage=? AND status='completed')`)
+    .all(taskId, stage, taskId, stage).map(run => run.agent_id));
+  const start = team.workers.findIndex(worker => worker.id === agentId) + 1;
+  const order = [...team.workers.slice(start), ...team.workers.slice(0, start)]
+    .filter(worker => worker.id !== agentId && !failed.has(worker.id));
+  return order.find(hasTerminal) || (terminal ? null : order[0]) || null;
 }
 
 // Resolve team roles again before each stage so that disabled or removed agents cannot run.
@@ -38,5 +54,5 @@ export function teamPipeline(teamId) {
 }
 
 export function holdsStage(team, stage, agentId) {
-  return stage === 'part' ? team.workers.some(worker => worker.id === agentId) : team[stage]?.id === agentId;
+  return ['part', 'implement', 'integrate'].includes(stage) ? team.workers.some(worker => worker.id === agentId) : team[stage]?.id === agentId;
 }

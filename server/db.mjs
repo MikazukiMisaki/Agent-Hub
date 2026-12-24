@@ -148,6 +148,7 @@ for (const [table, column, definition] of [
   ['tasks', 'parent_id', "TEXT NOT NULL DEFAULT ''"],
   ['tasks', 'wave', 'INTEGER NOT NULL DEFAULT 0'],
   ['tasks', 'part_files', "TEXT NOT NULL DEFAULT '[]'"],
+  ['tasks', 'needs_terminal', 'INTEGER NOT NULL DEFAULT 0'],
   ['tasks', 'parts_head', "TEXT NOT NULL DEFAULT ''"],
   ['team_members', 'model_override', "TEXT NOT NULL DEFAULT ''"],
   ['agents', 'managed', 'INTEGER NOT NULL DEFAULT 0'],

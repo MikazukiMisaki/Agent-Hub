@@ -3,7 +3,7 @@ import { unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { db, newId, nowIso, parseJson, recordEvent } from './db.mjs';
 import { git, reviewSnapshot } from './git-tools.mjs';
-import { teamPipeline } from './pipeline.mjs';
+import { hasTerminal, substitute, teamPipeline } from './pipeline.mjs';
 
 const MAX_WAVES = 5;
 const MAX_PARTS = 12;
@@ -55,7 +55,11 @@ export function parsePlan(text, workers) {
       const wanted = String(part.worker || '').trim().toLowerCase();
       const sameProvider = workers.filter(worker => worker.provider === wanted);
       const named = workers.find(worker => worker.name.toLowerCase() === wanted) || (sameProvider.length === 1 ? sameProvider[0] : undefined);
-      return { title, instructions, files: part.files.map(scope), worker: named || workers[turn++ % workers.length] };
+      const terminal = part.terminal === true;
+      const able = terminal ? workers.filter(hasTerminal) : workers;
+      if (!able.length) throw unclear(`"${title}" needs a terminal, but no worker has one. Plan it without commands.`);
+      if (named && !able.includes(named)) throw unclear(`"${title}" needs a terminal, but ${named.name} has none. Choose ${able.map(worker => worker.name).join(' or ')}.`);
+      return { title, instructions, terminal, files: part.files.map(scope), worker: named || able[turn++ % able.length] };
     });
     parts.forEach((part, index) => {
       for (const other of parts.slice(index + 1)) {
@@ -101,7 +105,7 @@ export async function planningContext(cwd, workers) {
   // -z keeps names outside ASCII readable. Git escapes them otherwise.
   const files = (await git(cwd, ['ls-files', '-z'])).split('\0').filter(Boolean);
   const list = describeFiles(files);
-  return `\n\nWorkers available (use these exact names): ${workers.map(worker => `${worker.name} [${worker.provider}]`).join(', ')}
+  return `\n\nWorkers available (use these exact names): ${workers.map(worker => `${worker.name} [${worker.provider}, ${hasTerminal(worker) ? 'can run commands' : 'no terminal, edits files only'}]`).join(', ')}
 Files in the repository (${files.length}), grouped by folder:\n${list}${list.includes(' more not listed]') ? '\nSome names are left out. Look inside those folders before you assign paths in them.' : ''}`;
 }
 
@@ -109,15 +113,15 @@ Files in the repository (${files.length}), grouped by folder:\n${list}${list.inc
 export function createParts(task, plan, now) {
   db.prepare("UPDATE tasks SET status='cancelled',updated_at=? WHERE parent_id=? AND status IN ('draft','queued','paused','failed')").run(now, task.id);
   db.prepare('UPDATE tasks SET wave=0 WHERE parent_id=?').run(task.id);
-  const insert = db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage,parent_id,wave,part_files,base_sha)
-    VALUES (?,?,?,?,?,?,'local',?,?,?,?,?,'part',?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage,parent_id,wave,part_files,base_sha,needs_terminal)
+    VALUES (?,?,?,?,?,?,'local',?,?,?,?,?,'part',?,?,?,?,?)`);
   plan.waves.forEach((parts, index) => {
     for (const part of parts) {
       const others = parts.filter(item => item !== part).map(item => `- ${item.title}: ${item.files.join(', ') || 'whole repository'}`).join('\n');
       const description = `Overall goal: ${task.title}\n${task.description}\n\nShared plan and contracts:\n${plan.contract}\n\nYour part: ${part.title}\n${part.instructions}\n\nPaths you own:\n${part.files.map(file => `- ${file || 'whole repository'}`).join('\n')}${others ? `\n\nOther workers are building these parts at the same time in separate copies. You cannot see their work, so rely on the contracts and leave their paths alone:\n${others}` : ''}`;
       const id = newId();
       insert.run(id, task.project_id, `${task.title} · ${part.title}`, description, index ? 'draft' : 'queued', task.priority, id, part.worker.id,
-        `${task.project_id}:${id}`, now, now, task.id, index + 1, JSON.stringify(part.files), task.base_sha);
+        `${task.project_id}:${id}`, now, now, task.id, index + 1, JSON.stringify(part.files), task.base_sha, Number(part.terminal));
       recordEvent(id, 'task_created', 'Agent Hub', `Wave ${index + 1} · ${part.worker.name}`);
     }
   });
@@ -181,9 +185,9 @@ async function advance(parent, emit) {
   const team = teamPipeline(db.prepare('SELECT team_id FROM projects WHERE id=?').get(parent.project_id).team_id);
   for (const part of parts.filter(item => item.status === 'failed' && !item.rework_count)) {
     // One other worker takes over before the owner has to step in.
-    const other = team.workers[(team.workers.findIndex(worker => worker.id === part.agent_id) + 1) % team.workers.length];
+    const other = substitute(team, part.id, 'part', part.agent_id, !!part.needs_terminal);
     db.prepare('UPDATE tasks SET rework_count=1 WHERE id=?').run(part.id);
-    if (other.id === part.agent_id) continue;
+    if (!other) continue;
     db.prepare("UPDATE tasks SET status='queued',agent_id=?,attempts=0,retry_at='',updated_at=? WHERE id=? AND status='failed'").run(other.id, nowIso(), part.id);
     recordEvent(part.id, 'task_reassigned', 'Agent Hub', `Previous worker failed. Reassigned to ${other.name}.`);
     emit('task.updated', { taskId: part.id });

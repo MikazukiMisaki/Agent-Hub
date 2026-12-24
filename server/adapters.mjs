@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { powershellArgs, runCommand } from './util.mjs';
-import { holdsStage, nextStep, teamPipeline } from './pipeline.mjs';
+import { holdsStage, nextStep, substitute, teamPipeline } from './pipeline.mjs';
 import { changedFiles, untrackedEvidence, reviewSnapshot } from './git-tools.mjs';
 import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -49,9 +49,9 @@ const PARALLEL_PLAN = `Plan this for several workers who build at the same time,
 First write the shared contracts: file layout, module boundaries, names, data shapes, function signatures and acceptance checks. Workers see only this text, so be exact.
 Then end with one JSON block in this form:
 \`\`\`json
-{"waves":[[{"title":"...","worker":"...","files":["src/core"],"instructions":"..."}]]}
+{"waves":[[{"title":"...","worker":"...","files":["src/core"],"terminal":false,"instructions":"..."}]]}
 \`\`\`
-Waves run in order and each starts from the merged result of the one before. Parts in the same wave run at the same time and cannot see each other, so they must own separate paths. If the skeleton, shared types or dependency files do not exist yet, make the first wave a single part that creates them. Then use as many workers at once as the work allows. Return {"waves":[]} if the task is too small to split.`;
+Waves run in order and each starts from the merged result of the one before. Parts in the same wave run at the same time and cannot see each other, so they must own separate paths. If the skeleton, shared types or dependency files do not exist yet, make the first wave a single part that creates them. Set "terminal" to true for a part that must run commands, such as a script, a build or tests, and give it to a worker that can run them. Then use as many workers at once as the work allows. Return {"waves":[]} if the task is too small to split.`;
 
 async function reviewEvidence(cwd, base) {
   const [files, diff] = await Promise.all([
@@ -355,6 +355,8 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   // A standalone review has no stage, so the queue could not restart it as a review.
   const retry = !ok && !entry.stopped && !fallback && (transient || unclear) && (task.stage || !review)
     && task.attempts + 1 < task.max_attempts;
+  // One worker without quota must not stop a parallel task after the parts are done.
+  const replaceable = !ok && !entry.stopped && !fallback && !retry && task.parallel && ['implement', 'integrate'].includes(task.stage);
   const finalStatus = entry.cancelled ? 'cancelled' : entry.stopped ? 'paused' : retry ? 'queued' : !ok ? 'failed'
     : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
   const tail = result.error ? `启动失败：${result.error.message}` : entry.stopped ? entry.reason : [
@@ -399,6 +401,13 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
           .run(newId(), taskId, 'Agent Hub', agent.name, `Your last reply could not be used: ${workflowError}`, finalAt);
         recordEvent(taskId, 'run_retry', 'Agent Hub', `Retrying in ${Math.round(RETRY_DELAY_MS / 1000)} seconds.`);
       }
+      const other = replaceable && standIn(taskId, task.stage, agent.id, project.id);
+      if (other) {
+        db.prepare("UPDATE tasks SET status='queued',agent_id=?,attempts=0,retry_at='' WHERE id=?").run(other.id, taskId);
+        db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
+          .run(newId(), taskId, 'Agent Hub', other.name, `${agent.name} could not finish this stage. Take it over. The worktree may hold unfinished edits, so check them first.`, finalAt);
+        recordEvent(taskId, 'task_reassigned', 'Agent Hub', `${agent.name} failed the ${task.stage} stage. Reassigned to ${other.name}.`);
+      }
     }
     db.exec('COMMIT');
   } catch (error) {
@@ -412,6 +421,12 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     return runAgent({ taskId, agentId: agent.id, review, emit, modelOverride: agent.fallback_model, fallbackAttempt: true });
   }
   return { runId, status: finalStatus, exitCode: result.code, output: entry.output, error: tail || null };
+}
+
+function standIn(taskId, stage, agentId, projectId) {
+  try {
+    return substitute(teamPipeline(db.prepare('SELECT team_id FROM projects WHERE id=?').get(projectId).team_id), taskId, stage, agentId);
+  } catch { return null; /* The team no longer supports the workflow, so leave the failure to the owner. */ }
 }
 
 export function recoverInterruptedRuns() {
