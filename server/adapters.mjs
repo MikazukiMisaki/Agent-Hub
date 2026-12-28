@@ -1,16 +1,18 @@
-import { spawn } from 'node:child_process';
+import { finalMessage, spawnAgent, stopChild } from './cli-io.mjs';
+export { finalMessage, spawnAgent, stopChild };
 import { randomUUID } from 'node:crypto';
-import { powershellArgs, runCommand } from './util.mjs';
-import { holdsStage, nextStep, substitute, teamPipeline } from './pipeline.mjs';
-import { changedFiles, untrackedEvidence, reviewSnapshot } from './git-tools.mjs';
+import { runCommand } from './util.mjs';
+import { holdsStage, lastWorker, nextStep, substitute, teamPipeline } from './pipeline.mjs';
+import { changedFiles, untrackedEvidence, reviewSnapshot, treeOf } from './git-tools.mjs';
 import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import { queueCheck } from './stages.mjs';
 import { createParts, parsePlan, planningContext } from './parallel.mjs';
 import { fitSections, isGenerated, splitDiff } from './evidence.mjs';
 import { stopOrphans } from './orphans.mjs';
 import { db, dataDir, newId, nowIso, recordEvent, parseJson } from './db.mjs';
 
-const running = new Map();
+export const running = new Map();
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGENT_HUB_RUN_TIMEOUT_MS || 30 * 60 * 1000);
 const MAX_OUTPUT = 120_000;
 const RETRY_DELAY_MS = Number(process.env.AGENT_HUB_RETRY_DELAY_MS || 30_000);
@@ -36,7 +38,9 @@ function buildPrompt(task, agent, project, messages, review = false, evidence = 
     review: 'Verify the actual files against the task, independently of the worker summary. End your report with a separate line containing exactly VERDICT: PASS or VERDICT: CHANGES_REQUESTED.',
   };
   const unattended = !review && ['', 'part', 'implement', 'integrate'].includes(task.stage || '') ? UNATTENDED[agent.provider] || '' : '';
-  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
+  const checked = project.check_command && !review && ['', 'implement', 'integrate'].includes(task.stage || '')
+    ? `\nAfter you finish, Agent Hub runs this check in the worktree and only a zero exit code goes on to review: ${project.check_command}` : '';
+  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}${checked}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
 }
 
 // Nobody can answer a permission request during a run, and these CLIs end the run when one is refused.
@@ -102,18 +106,6 @@ export function commandSpec(agent, prompt, worktree, review, canWrite) {
   }
 }
 
-export function spawnAgent(command, args, cwd, env) {
-  if (process.platform === 'win32') {
-    return spawn('powershell.exe', powershellArgs(command, args, env.AGENT_HUB_LOAD_PS_PROFILE === '1'), {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-  }
-  return spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-}
-
 export function getRunningRun(taskId) {
   return running.get(taskId) || null;
 }
@@ -143,14 +135,6 @@ export function stopRun(taskId, reason = 'Operator stopped the run') {
   return true;
 }
 
-export function stopChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === 'win32' && child.pid) {
-    const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    killer.on('error', () => child.kill('SIGTERM'));
-  } else child.kill('SIGTERM');
-}
-
 function geminiResult(output) {
   let text = '';
   let error = '';
@@ -178,53 +162,6 @@ function geminiResult(output) {
     return { text: '', usage, error: String(error).slice(0, 500) };
   }
   return { text, usage };
-}
-
-export function finalMessage(provider, output) {
-  const messages = [];
-  let usage = null;
-  let error = '';
-  let model = '';
-  for (const line of output.split(/\r?\n/)) {
-    try {
-      const event = JSON.parse(line);
-      if (event.subtype === 'init' && typeof event.model === 'string') model = event.model;
-      if (event.type === 'error' || event.is_error || event.type === 'result' && event.subtype?.startsWith('error')) {
-        error = String(event.error?.data?.message || event.error?.message || event.message || event.result || 'CLI reported an error.').slice(0, 500);
-      }
-      if (provider === 'codex') {
-        if (event.type === 'item.completed' && event.item?.type === 'agent_message') messages.push(event.item.text || '');
-        if (event.type === 'turn.failed') error = String(event.error?.message || 'Codex could not complete the turn.').slice(0, 500);
-        // Codex also reports recoverable problems as errors. A completed turn supersedes them.
-        if (event.type === 'turn.completed') {
-          error = '';
-          usage = event.usage || usage;
-        }
-      } else if (provider === 'antigravity') {
-        if (event.event === 'init' && event.init?.model) model = event.init.model;
-        if (event.event === 'result' && event.result?.status && event.result.status !== 'SUCCESS') error = `Antigravity returned ${event.result.status}.`;
-        if (event.event === 'result' && event.result?.response) messages.push(event.result.response);
-        if (event.event === 'result' && event.result?.usage) usage = event.result.usage;
-      } else if (provider === 'opencode') {
-        if (event.type === 'text' && event.part?.text) messages.push(event.part.text);
-        if (event.part?.type === 'step-finish' && event.part.tokens) {
-          usage = { input_tokens: (usage?.input_tokens || 0) + event.part.tokens.input, output_tokens: (usage?.output_tokens || 0) + event.part.tokens.output };
-        }
-      } else if (provider === 'grok') {
-        if (event.type === 'result' && typeof event.result === 'string') messages.push(event.result);
-        if (event.type === 'result' && event.result?.response) messages.push(event.result.response);
-        if (event.type === 'result' && event.usage) usage = event.usage;
-      } else if (event.type === 'result' && event.result) {
-        messages.push(typeof event.result === 'string' ? event.result : JSON.stringify(event.result));
-        usage = event.usage || usage;
-        const cost = event._meta?.['codebuddy.ai/sessionCost']?.total;
-        if (cost) usage = { ...cost.usage, credits: cost.credits };
-      }
-    } catch { /* CLI may emit normal text alongside JSON events */ }
-  }
-  const text = messages.join('\n').trim();
-  if (!text && ['antigravity','opencode', 'workbuddy', 'grok'].includes(provider)) error ||= 'CLI did not return a complete response.';
-  return { text: text || (error ? '' : output.trim()), usage, error, model };
 }
 
 export async function runAgent({ taskId, agentId, review = false, emit, modelOverride = '', fallbackAttempt = false }) {
@@ -323,6 +260,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   let nextStage;
   let rejectionTarget;
   let revise = false;
+  let check = '';
   if (task.stage && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
     try {
       if (!parsed.text) throw new Error('The agent returned no handoff.');
@@ -330,20 +268,29 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
         const changes = await runCommand('git', ['status', '--porcelain'], { cwd: task.worktree });
         if (!changes.stdout) throw new Error('Worker produced no file changes. Inspect the output before retrying.');
       }
-      const policy = db.prepare('SELECT team_id,auto_pipeline,rework_limit,auto_delivery FROM projects WHERE id=?').get(project.id);
+      const policy = db.prepare('SELECT team_id,auto_pipeline,rework_limit,auto_delivery,check_command FROM projects WHERE id=?').get(project.id);
       if (policy.auto_delivery !== project.auto_delivery) throw new Error('Delivery settings changed. Retry this stage.');
       const team = teamPipeline(policy.team_id);
       if (!holdsStage(team, task.stage, agent.id)) throw new Error('Team roles changed. Check the workflow and reassign this task.');
       if (task.stage === 'plan' && task.parallel) parts = parsePlan(parsed.text, team.workers);
       const step = parts || task.stage === 'part' ? {} : nextStep({ stage: task.stage, text: parsed.text, hasQA: !!team.qa,
         reworks: task.rework_count, limit: policy.auto_pipeline ? policy.rework_limit : 0 });
-      if (step.hold) rejectionTarget = team.implement;
+      if (step.hold) rejectionTarget = lastWorker(team, taskId);
       nextStage = step.next;
       revise = !!step.revise;
-      if (nextStage) next = team[nextStage];
+      if (nextStage) next = revise ? lastWorker(team, taskId) : team[nextStage];
+      if (next && ['implement', 'integrate'].includes(task.stage)) check = policy.check_command;
     } catch (error) {
       workflowError = error.message;
       unclear = ['UNCLEAR_VERDICT', 'UNCLEAR_PLAN'].includes(error.code);
+    }
+  }
+  if (!task.stage && !review && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
+    // A single run without file changes is a report, so there is nothing to check.
+    const command = db.prepare('SELECT check_command FROM projects WHERE id=?').get(project.id).check_command;
+    if (command) {
+      const changed = async () => (await reviewSnapshot(task.worktree)).tree !== await treeOf(task.worktree, task.base_sha || 'HEAD');
+      if (await changed().catch(() => true)) check = command;
     }
   }
   running.delete(taskId);
@@ -358,7 +305,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   // One worker without quota must not stop a parallel task after the parts are done.
   const replaceable = !ok && !entry.stopped && !fallback && !retry && task.parallel && ['implement', 'integrate'].includes(task.stage);
   const finalStatus = entry.cancelled ? 'cancelled' : entry.stopped ? 'paused' : retry ? 'queued' : !ok ? 'failed'
-    : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
+    : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : check || next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
   const tail = result.error ? `启动失败：${result.error.message}` : entry.stopped ? entry.reason : [
     workflowError || parsed.error || inputError?.message, result.code !== 0 ? `Process exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}` : '',
   ].filter(Boolean).join(' · ');
@@ -372,9 +319,10 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     if (ok) {
       const summary = parsed.text.slice(-18_000) || `${agent.name} 已结束运行。`;
       db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
-        .run(newId(), taskId, agent.name, next?.name || rejectionTarget?.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
+        .run(newId(), taskId, agent.name, check ? 'team' : next?.name || rejectionTarget?.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
       if (parts) createParts(task, parts, finalAt);
       else if (task.stage === 'part') recordEvent(taskId, 'part_finished', agent.name, 'Part finished. Waiting to be merged.');
+      else if (check) queueCheck(taskId, check);
       else if (next) {
         db.prepare('UPDATE tasks SET delivery_tree=? WHERE id=?').run(nextStage === 'review' ? snapshot?.tree || '' : '',taskId);
         db.prepare('UPDATE tasks SET stage=?,agent_id=?,attempts=0,progress=?,rework_count=rework_count+? WHERE id=?')

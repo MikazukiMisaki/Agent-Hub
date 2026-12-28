@@ -437,6 +437,7 @@ html[data-theme='light'] .modal-backdrop { background: rgba(19, 24, 38, .48); }
 .web-handoff p { font-size: 13px; line-height: 1.6; color: var(--text-soft); margin: 0; }
 .web-handoff textarea { display: block; border-radius: 9px; background: var(--panel); color: var(--text); width: 100%; border: 1px solid var(--line-strong); resize: vertical; padding: 10px; font-size: 13px; line-height: 1.55; }
 .web-handoff form { display: grid; gap: 10px; justify-items: end; }
+.intake summary { cursor: pointer; font-size: 13px; color: var(--text-soft); padding: 4px 0; }.intake label.button { cursor: pointer; }.intake-notice { white-space: pre-wrap; overflow-wrap: anywhere; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 9px; }
 .run-details { border-bottom: 1px solid var(--line); }
 .run-details summary { display: flex; align-items: center; gap: 9px; padding: 9px 0; font-size: 12px; cursor: pointer; color: var(--muted); flex-wrap: wrap; overflow-wrap: anywhere; }
 .run-details summary strong { color: var(--text); }

@@ -9,7 +9,9 @@ import { initializeEngine, createProject, updateProject, createTask, queueTask, 
   reassignTask, handoffTask, startReview, addMessage, listTasks, getTask, listApprovals, decideApproval,
   requestGitHubComment, getOverview, addAgent, updateAgent, listTeams, createTeam, updateTeam, prepareTaskWorktree,
   connectDetectedAgents, removeAgent } from './engine.mjs';
-import { runCommand, readJson, sendJson } from './util.mjs';
+import { runCommand, readBody, readJson, sendJson } from './util.mjs';
+import { importWork, submitWork, taskBrief, taskPackage, undoImport } from './intake.mjs';
+import { maxUpload } from './unzip.mjs';
 import { githubStatus, syncProject, listPullRequests, createPullRequest } from './github.mjs';
 import { gitStatus, gitAction, gitDiff } from './git.mjs';
 import { adapterTimeoutMs, stopRun } from './adapters.mjs';
@@ -232,7 +234,7 @@ async function scanSystem() {
 function projectsWithCounts() {
   return db.prepare(`SELECT p.*, COUNT(DISTINCT t.id) AS task_count,
     SUM(CASE WHEN t.status='running' THEN 1 ELSE 0 END) AS running_count,
-    SUM(CASE WHEN t.status IN ('queued','draft') THEN 1 ELSE 0 END) AS pending_count,tm.name AS team_name
+    SUM(CASE WHEN t.status IN ('queued','draft','waiting_member') THEN 1 ELSE 0 END) AS pending_count,tm.name AS team_name
     FROM projects p LEFT JOIN tasks t ON t.project_id=p.id LEFT JOIN teams tm ON tm.id=p.team_id GROUP BY p.id ORDER BY p.updated_at DESC`).all();
 }
 
@@ -318,11 +320,16 @@ async function api(req, res, url) {
   const method = req.method || 'GET';
   const pathname = url.pathname;
   const segments = pathname.split('/').filter(Boolean).map(decodeURIComponent);
-  const body = ['POST', 'PATCH', 'PUT'].includes(method) ? await readJson(req) : {};
+  // Finished work arrives as a file, so read it before the JSON body.
+  if (method === 'POST' && segments[1] === 'tasks' && segments[3] === 'import' && req.headers['content-type'] === 'application/zip') {
+    return sendJson(res, 200, await importWork(segments[2], await readBody(req, maxUpload), broadcast));
+  }
+  const patch = segments[1] === 'tasks' && segments[3] === 'import';
+  const body = ['POST', 'PATCH', 'PUT'].includes(method) ? await readJson(req, patch ? 10_000_000 : undefined) : {};
 
   if (method === 'GET' && pathname === '/api/health') {
     const tools = await scanSystem();
-    return sendJson(res, 200, { ok: true, name: 'Agent Hub', version: '0.1.0', node: process.version, dataDir, runTimeout: adapterTimeoutMs, tools, usage: usageSummary() });
+    return sendJson(res, 200, { ok: true, name: 'Agent Hub', version: '0.2.0', node: process.version, dataDir, runTimeout: adapterTimeoutMs, tools, usage: usageSummary() });
   }
   if (method === 'GET' && pathname === '/api/overview') return sendJson(res, 200, { ...getOverview(), usage: usageSummary() });
   if (['tasks','projects'].includes(segments[1]) && segments[2] && segments[3] === 'git') {
@@ -363,6 +370,15 @@ async function api(req, res, url) {
       const task = getTask(id);
       return task ? sendJson(res, 200, task) : sendJson(res, 404, { error: '找不到任务' });
     }
+    if (method === 'GET' && segments[3] === 'brief') return sendJson(res, 200, { brief: taskBrief(id) });
+    if (method === 'GET' && segments[3] === 'package') {
+      const file = await taskPackage(id);
+      res.writeHead(200, { 'content-type': 'application/zip', 'content-length': file.data.length, 'content-disposition': `attachment; filename="${file.name}"`, 'cache-control': 'no-store' });
+      return res.end(file.data);
+    }
+    if (method === 'POST' && segments[3] === 'import') return sendJson(res, 200, await importWork(id, body.patch, broadcast));
+    if (method === 'POST' && segments[3] === 'undo-import') return sendJson(res, 200, await undoImport(id, broadcast));
+    if (method === 'POST' && segments[3] === 'submit') return sendJson(res, 200, await submitWork(id, body, broadcast));
     if (method === 'POST' && segments[3] === 'run') return sendJson(res, 202, queueTask(id, body.pipeline === true || body.parallel === true, body.parallel === true));
     if (method === 'POST' && segments[3] === 'pause') return sendJson(res, 200, pauseTask(id));
     if (method === 'POST' && segments[3] === 'resume') return sendJson(res, 202, resumeTask(id));

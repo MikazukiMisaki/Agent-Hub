@@ -1,7 +1,7 @@
 import { db, newId, nowIso, recordEvent } from './db.mjs';
 import { assertGitIdle, baseBranch, githubName, gitStatus, publishReviewed } from './git.mjs';
 import { gh, git } from './git-tools.mjs';
-import { teamPipeline } from './pipeline.mjs';
+import { lastWorker, teamPipeline } from './pipeline.mjs';
 
 const active = new Set();
 const githubCLI = { command:gh, repositoryName:githubName };
@@ -53,9 +53,9 @@ function askOwner(task) {
 
 // Called inside the acceptance transaction, or when a CI check rejects a change.
 export function rework(task, project, note, human) {
-  const worker = teamPipeline(project.team_id).implement;
+  const worker = lastWorker(teamPipeline(project.team_id), task.id);
   const run = human || task.rework_count < project.rework_limit;
-  db.prepare(`UPDATE tasks SET status=?,stage='implement',agent_id=?,progress=25,attempts=0,delivery_state='',delivery_tree='',
+  db.prepare(`UPDATE tasks SET status=?,stage='implement',agent_id=?,progress=25,attempts=0,delivery_state='',delivery_tree='',check_pending=0,
     rework_count=?,retry_at='',delivery_error='',updated_at=? WHERE id=?`)
     .run(run?'queued':'changes_requested',worker.id,human ? 0 : task.rework_count+Number(run),nowIso(),task.id);
   db.prepare(`INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)`)

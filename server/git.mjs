@@ -41,6 +41,7 @@ async function inspect({ project, task, cwd }) {
     .some(marker => existsSync(path.join(directory.trim(), marker)));
   const blocked = !name ? 'Check out a branch before making changes.'
     : task && ['running','queued'].includes(task.status) ? 'Wait for the agent to finish or pause the task.'
+    : task?.status === 'waiting_member' ? 'A member is working on this. Hand the work in or pause the task first.'
     : inProgress || files.some(f => f.conflict) ? 'Finish the current Git operation and resolve conflicts first.' : '';
   const stamps = [];
   for (let i = 0; i < files.length; i += 32) {

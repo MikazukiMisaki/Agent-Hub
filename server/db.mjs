@@ -152,6 +152,14 @@ for (const [table, column, definition] of [
   ['tasks', 'parts_head', "TEXT NOT NULL DEFAULT ''"],
   ['team_members', 'model_override', "TEXT NOT NULL DEFAULT ''"],
   ['agents', 'managed', 'INTEGER NOT NULL DEFAULT 0'],
+  ['agents', 'intake', 'INTEGER NOT NULL DEFAULT 0'],
+  ['projects', 'check_command', "TEXT NOT NULL DEFAULT ''"],
+  ['projects', 'check_timeout', 'INTEGER NOT NULL DEFAULT 10'],
+  ['tasks', 'check_pending', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'check_tree', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'intake_head', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'intake_undo', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'intake_report', "TEXT NOT NULL DEFAULT ''"],
 ]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((field) => field.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);

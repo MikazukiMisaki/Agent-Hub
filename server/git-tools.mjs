@@ -9,7 +9,8 @@ const exec = promisify(execFile);
 
 // Preserve the leading spaces, NUL delimiters and final newline in Git's machine formats.
 export function git(cwd, args, options) {
-  return runNative('git', cwd, ['--literal-pathspecs', ...args], options);
+  // check-ignore refuses to run with literal pathspecs.
+  return runNative('git', cwd, args[0] === 'check-ignore' ? args : ['--literal-pathspecs', ...args], options);
 }
 
 export function gh(cwd, args, input) {
@@ -43,6 +44,8 @@ export async function reviewSnapshot(cwd) {
     return { head, tree:(await git(cwd,['write-tree'],{index})).trim() };
   } finally { await unlink(index).catch(() => {}); }
 }
+
+export const treeOf = async (cwd, commit) => (await git(cwd, ['rev-parse', '--verify', `${commit}^{tree}`])).trim();
 
 export async function changedFiles(cwd) {
   const raw = await git(cwd, ['status', '--porcelain=v1', '--no-renames', '--untracked-files=all', '-z']);
