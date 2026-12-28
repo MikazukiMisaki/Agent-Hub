@@ -105,13 +105,13 @@ export async function planningContext(cwd, workers) {
   // -z keeps names outside ASCII readable. Git escapes them otherwise.
   const files = (await git(cwd, ['ls-files', '-z'])).split('\0').filter(Boolean);
   const list = describeFiles(files);
-  return `\n\nWorkers available (use these exact names): ${workers.map(worker => `${worker.name} [${worker.provider}, ${hasTerminal(worker) ? 'can run commands' : 'no terminal, edits files only'}]`).join(', ')}
+  return `\n\nWorkers available (use these exact names): ${workers.map(worker => `${worker.name} [${worker.provider}, ${worker.mode === 'manual' ? 'works outside the Hub from a written brief and returns files, cannot run commands here' : hasTerminal(worker) ? 'can run commands' : 'no terminal, edits files only'}]`).join(', ')}
 Files in the repository (${files.length}), grouped by folder:\n${list}${list.includes(' more not listed]') ? '\nSome names are left out. Look inside those folders before you assign paths in them.' : ''}`;
 }
 
 // Runs inside the transaction that records the finished plan.
 export function createParts(task, plan, now) {
-  db.prepare("UPDATE tasks SET status='cancelled',updated_at=? WHERE parent_id=? AND status IN ('draft','queued','paused','failed')").run(now, task.id);
+  db.prepare("UPDATE tasks SET status='cancelled',updated_at=? WHERE parent_id=? AND status IN ('draft','queued','waiting_member','paused','failed')").run(now, task.id);
   db.prepare('UPDATE tasks SET wave=0 WHERE parent_id=?').run(task.id);
   const insert = db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage,parent_id,wave,part_files,base_sha,needs_terminal)
     VALUES (?,?,?,?,?,?,'local',?,?,?,?,?,'part',?,?,?,?,?)`);
@@ -194,7 +194,7 @@ async function advance(parent, emit) {
     return;
   }
   const stuck = parts.filter(part => part.status === 'failed' && part.rework_count);
-  if (stuck.length && !parts.some(part => ['queued', 'running'].includes(part.status))) {
+  if (stuck.length && !parts.some(part => ['queued', 'running', 'waiting_member'].includes(part.status))) {
     const detail = `Wave ${parent.wave} is waiting for you. Retry or cancel: ${stuck.map(part => part.title).join(', ')}.`;
     const last = db.prepare("SELECT detail,created_at FROM events WHERE task_id=? AND type='parts_blocked' ORDER BY rowid DESC LIMIT 1").get(parent.id);
     // Report each block once, and again only if a part was retried and failed again.

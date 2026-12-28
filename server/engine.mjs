@@ -3,21 +3,26 @@ import path from 'node:path';
 import { db, dataDir, newId, nowIso, publicTask, recordEvent, runStage } from './db.mjs';
 import { runAgent, recoverInterruptedRuns, stopRun, getRunningRun } from './adapters.mjs';
 import { runCommand, slug } from './util.mjs';
-import { holdsStage, reworkLimit, teamPipeline } from './pipeline.mjs';
+import { authorsOf, autoAccepts, holdsStage, reworkLimit, takesIntake, teamPipeline } from './pipeline.mjs';
+import { checkCommand, checkDue, checkTimeout, runCheck } from './check.mjs';
+import { offerToMember } from './intake.mjs';
 import { pumpParts } from './parallel.mjs';
+import { OWNER, ownerAcceptance, ownerCheckInput, sendToReview, setOwnerCheck } from './acceptance.mjs';
 import { assertGitIdle } from './git.mjs';
 import { checkReport, fetchBase, pumpDeliveries, rework, validateDelivery } from './delivery.mjs';
 
 const MAX_PARALLEL = Math.max(1, Number(process.env.AGENT_HUB_MAX_PARALLEL || 4));
 const activeTasks = new Set();
+const syncFailures = new Map();
 let emit = () => {};
 let queueTimer;
 let githubTimer;
 
 const transitions = {
   draft: new Set(['queued', 'cancelled']),
-  queued: new Set(['running', 'paused', 'cancelled', 'failed']),
+  queued: new Set(['running', 'waiting_member', 'paused', 'cancelled', 'failed']),
   running: new Set(['paused', 'cancelled', 'awaiting_review', 'awaiting_approval', 'failed']),
+  waiting_member: new Set(['paused', 'cancelled']),
   paused: new Set(['queued', 'cancelled']),
   failed: new Set(['queued', 'cancelled']),
   awaiting_review: new Set(['queued', 'cancelled', 'awaiting_approval', 'changes_requested', 'completed']),
@@ -50,13 +55,17 @@ export function initializeEngine(broadcast) {
 }
 
 async function pollGitHub() {
-  const projects = db.prepare('SELECT id FROM projects WHERE auto_sync=1 AND github_repo IS NOT NULL').all();
+  const projects = db.prepare('SELECT id, name FROM projects WHERE auto_sync=1 AND github_repo IS NOT NULL').all();
   for (const project of projects) {
     try {
       const { syncProject } = await import('./github.mjs');
       await syncProject(project.id, emit);
+      syncFailures.delete(project.id);
     } catch (error) {
-      recordEvent(null, 'github_sync_failed', 'Agent Hub', error.message);
+      // The timer repeats every few minutes. Record a failure once, until it changes or a sync succeeds.
+      if (syncFailures.get(project.id) === error.message) continue;
+      syncFailures.set(project.id, error.message);
+      recordEvent(null, 'github_sync_failed', 'Agent Hub', `${project.name}: ${error.message}`);
       emit('activity.updated', {});
     }
   }
@@ -64,14 +73,15 @@ async function pollGitHub() {
 
 async function pumpQueue() {
   if (activeTasks.size >= MAX_PARALLEL) return;
-  const candidates = db.prepare(`SELECT t.id,t.agent_id,t.max_attempts,t.attempts
-    FROM tasks t JOIN agents a ON a.id=t.agent_id
-    WHERE t.status='queued' AND t.retry_at<=? AND a.enabled=1 AND a.mode='cli'
+  const candidates = db.prepare(`SELECT t.id,t.agent_id,t.max_attempts,t.attempts,t.check_pending
+    FROM tasks t LEFT JOIN agents a ON a.id=t.agent_id
+    WHERE t.status='queued' AND t.retry_at<=? AND (t.check_pending=1 OR (a.enabled=1
+      AND (a.mode='cli' OR (a.mode='manual' AND a.intake=1 AND a.provider<>'gemini-web'))))
     ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, t.created_at ASC`).all(nowIso());
   for (const task of candidates) {
     if (activeTasks.size >= MAX_PARALLEL) break;
     if (activeTasks.has(task.id)) continue;
-    if (task.attempts >= task.max_attempts) {
+    if (!task.check_pending && task.attempts >= task.max_attempts) {
       setStatus(task.id, 'failed', 'Agent Hub', '达到自动重试次数上限，请检查日志后手动重新派遣。');
       continue;
     }
@@ -99,7 +109,7 @@ async function addWorktree(taskId) {
   const directory = path.join(dataDir, 'worktrees', task.id);
   const branch = `agent-hub/${task.id.slice(0, 8)}-${slug(task.title)}`;
   mkdirSync(path.dirname(directory), { recursive: true });
-  const base = task.parent_id ? task.base_sha : project.auto_delivery && task.stage ? await fetchBase(project) : project.base_ref;
+  const base = task.parent_id ? task.base_sha : project.auto_delivery && (task.stage || autoAccepts(project)) ? await fetchBase(project) : project.base_ref;
   await runCommand('git', ['worktree', 'add', '-b', branch, directory, base], { cwd: project.path, timeout: 60_000 });
   const sha = (await runCommand('git',['rev-parse','HEAD'],{cwd:directory})).stdout;
   db.prepare('UPDATE tasks SET worktree=?,branch=?,base_sha=?,updated_at=? WHERE id=?').run(directory, branch,sha, nowIso(), taskId);
@@ -121,11 +131,22 @@ export async function prepareTaskWorktree(taskId) {
 async function prepareAndRun(taskId, agentId, review = false) {
   try {
     await ensureWorktree(taskId);
-    const current = db.prepare('SELECT t.status,t.agent_id,t.stage,p.team_id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?').get(taskId);
+    const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+    const project = db.prepare('SELECT * FROM projects WHERE id=?').get(task.project_id);
+    if (await checkDue(task, project)) return await runCheck({ taskId, emit });
+    const current = db.prepare('SELECT status,agent_id,stage FROM tasks WHERE id=?').get(taskId);
     if (current?.status !== 'queued' || current.agent_id !== agentId) return;
-    if (current.stage && !holdsStage(teamPipeline(current.team_id), current.stage, agentId)) {
+    const automatic = autoAccepts(project);
+    if (automatic && ['qa', 'review'].includes(current.stage) && authorsOf(taskId).has(agentId)) {
+      // Someone turned the switch on, or moved the task, after an author became the reviewer.
+      sendToReview(task, project, 'Agent Hub', current.stage === 'review' ? 'review' : '');
+      return emit('task.updated', { taskId });
+    }
+    if (current.stage && !holdsStage(teamPipeline(project.team_id), current.stage, agentId, automatic)) {
       throw new Error('Team roles changed. Check the workflow and reassign this task.');
     }
+    const agent = db.prepare('SELECT * FROM agents WHERE id=?').get(agentId);
+    if (takesIntake(agent)) return await offerToMember(task, agent, emit);
     await runAgent({ taskId, agentId, review: review || ['qa', 'review'].includes(current.stage), emit });
   } catch (error) {
     const current = db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId);
@@ -148,13 +169,20 @@ export async function createProject(input) {
   const now = nowIso();
   const id = newId();
   if (input.auto_pipeline) teamPipeline(team.id);
+  const check = checkCommand(input.check_command);
   validateDelivery({...input,github_repo:githubRepo});
-  db.prepare(`INSERT INTO projects (id,name,path,github_repo,base_ref,auto_sync,auto_dispatch,created_at,updated_at,team_id,auto_pipeline,rework_limit,auto_delivery)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.name?.trim() || path.basename(projectPath), projectPath,
-      githubRepo || null, input.base_ref?.trim() || branch.stdout || 'main', input.auto_sync ? 1 : 0, input.auto_dispatch ? 1 : 0, now, now, team.id, input.auto_pipeline ? 1 : 0, reworkLimit(input.rework_limit ?? (input.auto_delivery ? 2 : 0)), Number(!!input.auto_delivery));
+  validateAcceptance(input);
+  db.prepare(`INSERT INTO projects (id,name,path,github_repo,base_ref,auto_sync,auto_dispatch,created_at,updated_at,team_id,auto_pipeline,rework_limit,auto_delivery,check_command,check_timeout,auto_accept)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.name?.trim() || path.basename(projectPath), projectPath,
+      githubRepo || null, input.base_ref?.trim() || branch.stdout || 'main', input.auto_sync ? 1 : 0, input.auto_dispatch ? 1 : 0, now, now, team.id, input.auto_pipeline ? 1 : 0, reworkLimit(input.rework_limit ?? (input.auto_delivery || input.auto_accept ? 2 : 0)), Number(!!input.auto_delivery), check, checkTimeout(input.check_timeout ?? 10), Number(!!input.auto_accept));
+  if (check) recordEvent(null, 'check_command_changed', 'Human Owner', `${input.name?.trim() || path.basename(projectPath)}: ${check}`);
   recordEvent(null, 'project_created', 'Human Owner', `已连接项目 ${input.name || path.basename(projectPath)} · ${projectPath}`);
   emit('project.updated', { projectId: id });
   return db.prepare('SELECT * FROM projects WHERE id=?').get(id);
+}
+
+function validateAcceptance(project) {
+  if (project.auto_accept && !project.auto_pipeline) throw new Error('Automatic acceptance requires the team workflow.');
 }
 
 function parseGitHubRepo(remote) {
@@ -173,18 +201,24 @@ export function updateProject(projectId, input) {
     auto_dispatch: input.auto_dispatch === undefined ? current.auto_dispatch : input.auto_dispatch ? 1 : 0,
     auto_pipeline: input.auto_pipeline === undefined ? current.auto_pipeline : input.auto_pipeline ? 1 : 0,
     auto_delivery: input.auto_delivery === undefined ? current.auto_delivery : Number(!!input.auto_delivery),
-    rework_limit: reworkLimit(input.rework_limit ?? (input.auto_delivery && !current.auto_delivery ? 2 : current.rework_limit)),
+    auto_accept: input.auto_accept === undefined ? current.auto_accept : Number(!!input.auto_accept),
+    rework_limit: reworkLimit(input.rework_limit ?? (input.auto_delivery && !current.auto_delivery || input.auto_accept && !current.auto_accept ? 2 : current.rework_limit)),
     team_id: input.team_id === undefined ? current.team_id : input.team_id,
+    check_command: input.check_command === undefined ? current.check_command : checkCommand(input.check_command),
+    check_timeout: input.check_timeout === undefined ? current.check_timeout : checkTimeout(input.check_timeout),
   };
   if (next.team_id && !db.prepare('SELECT id FROM teams WHERE id=?').get(next.team_id)) throw new Error('找不到指定 Agent Team');
   if (next.auto_pipeline) teamPipeline(next.team_id);
   validateDelivery(next);
+  validateAcceptance(next);
   if (['base_ref','github_repo','auto_delivery','team_id'].some(key=>next[key]!==current[key]) &&
-      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done','reported') OR (stage<>'' AND status IN ('running','queued','waiting_parts')))` ).get(projectId)) {
+      db.prepare(`SELECT 1 FROM tasks WHERE project_id=? AND (delivery_state NOT IN ('','done','reported') OR (stage<>'' AND status IN ('running','queued','waiting_member','waiting_parts')))` ).get(projectId)) {
     throw new Error('Finish active workflows before changing the delivery target or team.');
   }
-  db.prepare('UPDATE projects SET name=?,github_repo=?,base_ref=?,auto_sync=?,auto_dispatch=?,auto_pipeline=?,rework_limit=?,team_id=?,auto_delivery=?,updated_at=? WHERE id=?')
-    .run(next.name, next.github_repo, next.base_ref, next.auto_sync, next.auto_dispatch, next.auto_pipeline, next.rework_limit, next.team_id || null,next.auto_delivery, nowIso(), projectId);
+  db.prepare('UPDATE projects SET name=?,github_repo=?,base_ref=?,auto_sync=?,auto_dispatch=?,auto_pipeline=?,rework_limit=?,team_id=?,auto_delivery=?,check_command=?,check_timeout=?,auto_accept=?,updated_at=? WHERE id=?')
+    .run(next.name, next.github_repo, next.base_ref, next.auto_sync, next.auto_dispatch, next.auto_pipeline, next.rework_limit, next.team_id || null,next.auto_delivery, next.check_command, next.check_timeout, next.auto_accept, nowIso(), projectId);
+  if (next.auto_accept !== current.auto_accept) recordEvent(null, 'auto_accept_changed', OWNER, `${next.name}: ${next.auto_accept ? 'on' : 'off'}`);
+  if (next.check_command !== current.check_command) recordEvent(null, 'check_command_changed', 'Human Owner', `${next.name}: ${next.check_command || '(off)'}`);
   emit('project.updated', { projectId });
   return db.prepare('SELECT * FROM projects WHERE id=?').get(projectId);
 }
@@ -200,14 +234,16 @@ export function createTask(input) {
   if (agent && project.team_id && !db.prepare('SELECT 1 AS ok FROM team_members WHERE team_id=? AND agent_id=?').get(project.team_id, agent.id)) {
     throw new Error('所选 Agent 不属于该项目绑定的团队。');
   }
+  const ownerCheck = ownerCheckInput({ steps: input.owner_steps, record: input.owner_record });
   const id = newId();
   const now = nowIso();
   if (!input.title?.trim()) throw new Error('Enter a task title.');
-  const status = (input.status === 'queued' || (!input.status && pipeline && project.auto_delivery)) && agent?.enabled && agent.mode === 'cli' ? 'queued' : 'draft';
+  const status = (input.status === 'queued' || (!input.status && pipeline && project.auto_delivery)) && agent?.enabled && (agent.mode === 'cli' || takesIntake(agent)) ? 'queued' : 'draft';
   db.prepare(`INSERT INTO tasks (id,project_id,title,description,status,priority,source,source_id,agent_id,loop_key,created_at,updated_at,stage,parallel)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, project.id, input.title.trim(), input.description?.trim() || '', status,
       input.priority || 'normal', 'local', id, agent?.id || null, `${project.id}:${id}`, now, now, pipeline ? 'plan' : '', Number(input.parallel === true));
   recordEvent(id, 'task_created', 'Human Owner', `已创建任务：${input.title.trim()}`);
+  if (input.owner_check) setOwnerCheck(id, { needed: true, ...ownerCheck });
   if (status === 'queued') {
     setStatus(id, 'queued', 'Human Owner', '人工确认后派遣。');
     void pumpQueue();
@@ -226,16 +262,18 @@ export function queueTask(taskId, startPipeline = false, parallel = false) {
     if (!['draft', 'failed', 'changes_requested'].includes(task.status)) throw new Error('This task cannot start a team workflow now.');
     const project = db.prepare('SELECT team_id FROM projects WHERE id=?').get(task.project_id);
     task.agent_id = teamPipeline(project.team_id).plan.id;
-    db.prepare("UPDATE tasks SET stage='plan',agent_id=?,parallel=? WHERE id=?").run(task.agent_id, Number(parallel), taskId);
+    task.check_pending = 0;
+    db.prepare("UPDATE tasks SET stage='plan',agent_id=?,parallel=?,check_pending=0 WHERE id=?").run(task.agent_id, Number(parallel), taskId);
   }
-  if (!task.agent_id) throw new Error('请先选择一个 Agent');
-  const agent = db.prepare('SELECT * FROM agents WHERE id=?').get(task.agent_id);
+  if (!task.agent_id && !task.check_pending) throw new Error('请先选择一个 Agent');
+  // Only the check is left to run, so the member does not have to be available.
+  const agent = task.check_pending ? { name: 'Check', enabled: 1 } : db.prepare('SELECT * FROM agents WHERE id=?').get(task.agent_id);
   if (!agent.enabled) throw new Error(`${agent.name} 已停用，请先重新启用或改派给其他 Agent。`);
-  if (agent.mode === 'manual') throw new Error(`${agent.name} 目前需要人工接力`);
+  if (agent.mode === 'manual' && !takesIntake(agent)) throw new Error(`${agent.name} 目前需要人工接力`);
   if (task.status === 'queued') return publicTask(task);
   setStatus(taskId, 'queued', 'Human Owner', `派遣给 ${agent.name}`);
   // Each explicit dispatch starts a fresh retry budget. Prior runs remain in the audit log.
-  db.prepare("UPDATE tasks SET attempts=0,retry_at='' WHERE id=?").run(taskId);
+  db.prepare("UPDATE tasks SET attempts=0,retry_at='',stop_reason='' WHERE id=?").run(taskId);
   db.prepare("UPDATE approvals SET status='superseded',decided_at=? WHERE task_id=? AND status='pending' AND kind IN ('acceptance','review')")
     .run(nowIso(), taskId);
   void pumpQueue();
@@ -279,10 +317,22 @@ export function reassignTask(taskId, agentId) {
   if (task.status === 'running') throw new Error('请先暂停正在运行的任务，再重新分配。');
   const project = db.prepare('SELECT team_id FROM projects WHERE id=?').get(task.project_id);
   if (project?.team_id && !db.prepare('SELECT 1 AS ok FROM team_members WHERE team_id=? AND agent_id=?').get(project.team_id, agent.id)) throw new Error('此 Agent 不属于项目团队。');
-  db.prepare("UPDATE tasks SET agent_id=?,stage=CASE WHEN parent_id<>'' THEN stage ELSE '' END,status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
+  assignMember(task, agent, project);
   recordEvent(taskId, 'task_reassigned', 'Human Owner', `重新分配给 ${agent.name}`);
   emit('task.updated', { taskId });
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
+}
+
+// A member who takes work by hand keeps the workflow stage, so the result still goes through the check and the review.
+function assignMember(task, agent, project) {
+  const intake = takesIntake(agent);
+  let stage = task.parent_id ? task.stage : '';
+  if (intake && ['implement', 'integrate'].includes(task.stage) && holdsStage(teamPipeline(project.team_id), task.stage, agent.id)) stage = task.stage;
+  const active = ['queued', 'waiting_member'].includes(task.status);
+  const status = !active ? task.status : agent.mode === 'manual' && !intake ? 'draft' : 'queued';
+  db.prepare("UPDATE tasks SET agent_id=?,stage=?,status=?,check_pending=0,intake_head='',intake_undo='',intake_report='',updated_at=? WHERE id=?")
+    .run(agent.id, stage, status, nowIso(), task.id);
+  if (status === 'queued') void pumpQueue();
 }
 
 export function handoffTask(taskId, input) {
@@ -296,11 +346,11 @@ export function handoffTask(taskId, input) {
   // Workflow steps also record handoffs. Only manual ones count here, the workflow has its own revision limit.
   const handoffCount = db.prepare("SELECT COUNT(*) AS count FROM events WHERE task_id=? AND type='handoff' AND detail LIKE '交接给 %'").get(taskId).count;
   if (handoffCount >= 6) throw new Error('此任务已达到 6 次交接上限，请 Human Owner 检查循环派单。');
-  const recent = db.prepare('SELECT agent_id FROM runs WHERE task_id=? ORDER BY started_at DESC LIMIT 2').all(taskId).map((run) => run.agent_id);
+  const recent = db.prepare("SELECT agent_id FROM runs WHERE task_id=? AND stage<>'check' ORDER BY started_at DESC LIMIT 2").all(taskId).map((run) => run.agent_id);
   if (recent.length >= 2 && recent[0] === agent.id && recent[1] === task.agent_id) throw new Error('检测到 Agent 间循环交接，请由 Human Owner 重新指定成员。');
   db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
     .run(newId(), taskId, input.sender || 'Human Owner', agent.name, input.message?.trim() || '请接手并检查当前 Worktree 的进度。', nowIso());
-  db.prepare("UPDATE tasks SET agent_id=?,stage=CASE WHEN parent_id<>'' THEN stage ELSE '' END,status=CASE WHEN status='queued' AND ?='manual' THEN 'draft' ELSE status END,updated_at=? WHERE id=?").run(agent.id, agent.mode, nowIso(), taskId);
+  assignMember(task, agent, project);
   recordEvent(taskId, 'handoff', input.sender || 'Human Owner', `交接给 ${agent.name}：${input.message || '请求协助'}`);
   emit('task.updated', { taskId });
   return publicTask(db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId));
@@ -319,7 +369,7 @@ export function startReview(taskId, agentId) {
   if (activeTasks.size >= MAX_PARALLEL) throw new Error(`当前并行上限为 ${MAX_PARALLEL}，请等其他 Agent 空闲后再审计。`);
   db.prepare("UPDATE approvals SET status='superseded',decided_at=? WHERE task_id=? AND kind IN ('acceptance','review') AND status='pending'").run(nowIso(), taskId);
   activeTasks.add(taskId);
-  db.prepare("UPDATE tasks SET status='queued',stage='',updated_at=? WHERE id=?").run(nowIso(), taskId);
+  db.prepare("UPDATE tasks SET status='queued',stage='',check_pending=0,updated_at=? WHERE id=?").run(nowIso(), taskId);
   void (async () => {
     if (task.worktree && existsSync(task.worktree)) {
       await runAgent({ taskId, agentId, review: true, emit }).catch((error) => {
@@ -361,7 +411,26 @@ export function listTasks() {
     FROM tasks t JOIN projects p ON p.id=t.project_id LEFT JOIN teams tm ON tm.id=p.team_id LEFT JOIN agents a ON a.id=t.agent_id
     LEFT JOIN team_members member ON member.team_id=p.team_id AND member.agent_id=a.id
     LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE task_id=t.id AND status='running' AND t.status='running' ORDER BY started_at DESC LIMIT 1)
-    ORDER BY t.updated_at DESC`).all().map(task => ({ ...task, activity: getRunningRun(task.id)?.activity || '' }));
+    ORDER BY t.updated_at DESC`).all().map(task => ({ ...task, ...progressOf(task) }));
+}
+
+const TROUBLE = ['failed', 'changes_requested', 'paused'];
+
+function progressOf(task) {
+  const run = getRunningRun(task.id);
+  const since = () => db.prepare('SELECT MAX(created_at) AS at FROM events WHERE task_id=? AND type=?').get(task.id, 'member_waiting').at;
+  return {
+    activity: run?.activity || '', last_line: run?.line || '', last_output_at: run?.outputAt || '',
+    waiting_since: task.status === 'waiting_member' ? since() || task.updated_at : '',
+    problem: TROUBLE.includes(task.status) ? problemOf(task.id) : '',
+  };
+}
+
+// Why a task stands still: the reason that the Hub or a CLI recorded last.
+function problemOf(taskId) {
+  const event = db.prepare(`SELECT detail FROM events WHERE task_id=? AND detail<>'' AND type IN ('run_failed','run_stopped','run_recovered','check_failed','check_stopped','dispatch_failed','review_failed','changes_requested','review_changes_requested','parts_blocked','parts_failed','task_reassigned')
+    ORDER BY rowid DESC LIMIT 1`).get(taskId);
+  return (event?.detail || '').slice(0, 600);
 }
 
 export function getTask(taskId) {
@@ -381,7 +450,7 @@ export function getTask(taskId) {
 }
 
 export function listApprovals() {
-  return db.prepare(`SELECT ap.*,t.title AS task_title,t.issue_url,t.issue_number,t.issue_closed,t.project_id,t.pr_url,t.delivery_state,t.delivery_head,t.stage,p.name AS project_name
+  return db.prepare(`SELECT ap.*,t.owner_check,t.owner_steps,t.owner_record,t.stop_reason,t.title AS task_title,t.issue_url,t.issue_number,t.issue_closed,t.project_id,t.pr_url,t.delivery_state,t.delivery_head,t.stage,p.name AS project_name
     FROM approvals ap JOIN tasks t ON t.id=ap.task_id JOIN projects p ON p.id=t.project_id
     ORDER BY CASE ap.status WHEN 'pending' THEN 0 ELSE 1 END, ap.created_at DESC`).all();
 }
@@ -407,6 +476,10 @@ export async function decideApproval(approvalId, decision, note = '') {
       await publishGitHubComment(approval.task_id, approval.body);
     } finally { publishing.delete(approvalId); }
   }
+  if (approval.kind !== 'github_comment' && decision === 'approve' && !approval.reportHead) {
+    const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(approval.task_id);
+    approval.accept = await ownerAcceptance(approval, task, db.prepare('SELECT * FROM projects WHERE id=?').get(task.project_id));
+  }
   db.exec('BEGIN IMMEDIATE');
   try {
     applyDecision(approval, decision, note);
@@ -421,8 +494,8 @@ export async function decideApproval(approvalId, decision, note = '') {
 
 function applyDecision(approval, decision, note) {
   const now = nowIso();
-  const updated = db.prepare("UPDATE approvals SET status=?,decided_at=? WHERE id=? AND status='pending'")
-    .run(decision === 'approve' ? 'approved' : 'rejected', now, approval.id);
+  const updated = db.prepare("UPDATE approvals SET status=?,decided_at=?,decided_by=?,note=? WHERE id=? AND status='pending'")
+    .run(decision === 'approve' ? 'approved' : 'rejected', now, OWNER, note.trim().slice(0, 4000), approval.id);
   if (!updated.changes) throw new Error('审批不存在或已处理');
   if (approval.kind !== 'github_comment') {
     const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(approval.task_id);
@@ -441,6 +514,14 @@ function applyDecision(approval, decision, note) {
         db.prepare(`UPDATE tasks SET status='delivering',delivery_state='merge',progress=97,updated_at=? WHERE id=?`).run(now,task.id);
         recordEvent(task.id,'delivery_accepted','Human Owner',`Accepted ${task.delivery_head.slice(0,8)} for merge.`);
       }
+      return;
+    }
+    if (decision === 'approve' && note.trim() && (task.owner_check || approval.reason)) {
+      db.prepare(`INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,'team',?,?)`).run(newId(), task.id, OWNER, note.trim(), now);
+    }
+    if (approval.accept) {
+      if (!['awaiting_review','awaiting_approval'].includes(task.status) || task.delivery_state) throw new Error('This delivery is no longer awaiting approval.');
+      approval.accept();
       return;
     }
     if (decision==='reject' && task.stage==='review' && task.status==='awaiting_approval') {
@@ -471,7 +552,7 @@ function applyDecision(approval, decision, note) {
 export function requestGitHubComment(taskId) {
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task?.issue_number) throw new Error('任务没有关联 GitHub Issue');
-  const lastMessage = db.prepare('SELECT body FROM messages WHERE task_id=? AND sender != ? ORDER BY created_at DESC LIMIT 1').get(taskId, 'GitHub');
+  const lastMessage = db.prepare("SELECT body FROM messages WHERE task_id=? AND sender NOT IN ('GitHub','Check') ORDER BY created_at DESC LIMIT 1").get(taskId);
   const body = lastMessage?.body || 'Agent Hub 已收集任务进度。';
   const existing = db.prepare("SELECT * FROM approvals WHERE task_id=? AND kind='github_comment' AND body=? AND status='pending'").get(taskId, body);
   if (existing) return existing;
@@ -487,7 +568,7 @@ export function requestGitHubComment(taskId) {
 export function postLocalStatus(taskId) {
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task) throw new Error('找不到任务');
-  const latest = db.prepare('SELECT body FROM messages WHERE task_id=? ORDER BY created_at DESC LIMIT 1').get(taskId);
+  const latest = db.prepare("SELECT body FROM messages WHERE task_id=? AND sender<>'Check' ORDER BY created_at DESC LIMIT 1").get(taskId);
   const id = newId();
   db.prepare(`INSERT INTO approvals (id,task_id,kind,title,body,status,created_at)
     VALUES (?,?, 'acceptance', ?, ?, 'pending', ?)`)
@@ -514,7 +595,7 @@ export function listTeams() {
     ORDER BY t.created_at`).all();
   return teams.map((team) => ({
     ...team,
-    members: db.prepare(`SELECT tm.team_id,tm.agent_id,tm.role,tm.permissions_json,tm.model_override,a.name,a.provider,COALESCE(NULLIF(tm.model_override,''),a.model) AS model,a.command,a.mode,a.enabled
+    members: db.prepare(`SELECT tm.team_id,tm.agent_id,tm.role,tm.permissions_json,tm.model_override,a.name,a.provider,COALESCE(NULLIF(tm.model_override,''),a.model) AS model,a.command,a.mode,a.intake,a.enabled
       FROM team_members tm JOIN agents a ON a.id=tm.agent_id WHERE tm.team_id=? ORDER BY
       CASE tm.role WHEN 'Main Orchestrator' THEN 0 WHEN 'Dispatcher' THEN 1 WHEN 'Worker' THEN 2 WHEN 'Developer' THEN 3 WHEN 'Reviewer' THEN 4 ELSE 5 END,a.name`).all(team.id),
   }));
@@ -622,7 +703,7 @@ export function updateTeam(teamId, input) {
 export function addAgent(input) {
   const web = input.provider === 'gemini-web';
   if (web) input = { ...input, command: '', mode: 'manual', model: '', fallback_model: '' };
-  if (!input.name?.trim() || !input.provider || !web && !input.command?.trim()) throw new Error('名稱、Provider 與 CLI 命令為必填項');
+  if (!input.name?.trim() || !input.provider || !web && !(input.command?.trim() || input.mode === 'manual' && input.intake)) throw new Error('名稱、Provider 與 CLI 命令為必填項');
   const known = new Set(['antigravity', 'codex', 'opencode', 'claude', 'gemini', 'gemini-web', 'grok', 'cursor', 'qoder', 'zcode', 'workbuddy', 'custom']);
   if (!known.has(input.provider)) throw new Error('不支持的 Provider');
   if (input.provider === 'custom' && input.mode !== 'manual') throw new Error('自定义 Provider 尚未接入可验证的权限协议，请使用人工接力模式。');
@@ -633,9 +714,9 @@ export function addAgent(input) {
   const role = input.role?.trim() || 'Worker';
   db.exec('BEGIN IMMEDIATE;');
   try {
-    db.prepare(`INSERT INTO agents (id,name,provider,role,model,fallback_model,command,mode,enabled,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.name.trim(), input.provider, role, input.model?.trim() || '',
-        input.fallback_model?.trim() || '', input.command.trim(), input.mode === 'manual' ? 'manual' : 'cli', input.enabled === false ? 0 : 1, now, now);
+    db.prepare(`INSERT INTO agents (id,name,provider,role,model,fallback_model,command,mode,intake,enabled,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, input.name.trim(), input.provider, role, input.model?.trim() || '',
+        input.fallback_model?.trim() || '', (input.command || '').trim(), input.mode === 'manual' ? 'manual' : 'cli', Number(!web && input.mode === 'manual' && !!input.intake), input.enabled === false ? 0 : 1, now, now);
     if (team) {
       const permissions = ['repo:read', ...(web || ['Reviewer', 'QA'].includes(role) ? [] : ['repo:write'])];
       db.prepare('INSERT INTO team_members (team_id,agent_id,role,permissions_json,created_at) VALUES (?,?,?,?,?)')
@@ -658,13 +739,14 @@ export function updateAgent(agentId, input) {
   if (!current) throw new Error('找不到 Agent');
   if (current.provider === 'gemini-web') input = { ...input, command: '', mode: 'manual', model: '', fallback_model: '' };
   const next = { ...current, ...input, provider: current.provider };
+  next.intake = Number(next.mode === 'manual' && !!next.intake && current.provider !== 'gemini-web');
   if (next.provider === 'custom' && next.mode !== 'manual') throw new Error('自定义 Provider 尚未接入可验证的权限协议，请使用人工接力模式。');
-  db.prepare(`UPDATE agents SET name=?,role=?,model=?,fallback_model=?,command=?,mode=?,enabled=?,updated_at=?,managed=0 WHERE id=?`)
-    .run(next.name, next.role, next.model || '', next.fallback_model || '', next.command, next.mode || 'cli', next.enabled ? 1 : 0, nowIso(), agentId);
+  db.prepare(`UPDATE agents SET name=?,role=?,model=?,fallback_model=?,command=?,mode=?,intake=?,enabled=?,updated_at=?,managed=0 WHERE id=?`)
+    .run(next.name, next.role, next.model || '', next.fallback_model || '', next.command, next.mode || 'cli', next.intake, next.enabled ? 1 : 0, nowIso(), agentId);
   if (input.mode === 'manual') db.prepare('INSERT OR REPLACE INTO app_settings (key,value) VALUES (?,?)').run(`agent_mode:${agentId}`, 'manual');
   if (input.mode === 'cli') db.prepare('DELETE FROM app_settings WHERE key=?').run(`agent_mode:${agentId}`);
-  if (!next.enabled || next.mode === 'manual') {
-    db.prepare("UPDATE tasks SET status='draft',updated_at=? WHERE agent_id=? AND status='queued'").run(nowIso(), agentId);
+  if (!next.enabled || !(next.mode === 'cli' || takesIntake(next))) {
+    db.prepare("UPDATE tasks SET status='draft',updated_at=? WHERE agent_id=? AND status IN ('queued','waiting_member') AND check_pending=0").run(nowIso(), agentId);
   }
   emit('agent.updated', { agentId });
   return db.prepare('SELECT * FROM agents WHERE id=?').get(agentId);
@@ -683,7 +765,7 @@ export function removeAgent(agentId) {
     for (const task of affectedTasks) {
       recordEvent(task.id, 'agent_removed', 'Human Owner', `${agent.name} was removed; the task is now unassigned.`);
     }
-    db.prepare("UPDATE tasks SET status='draft',updated_at=? WHERE agent_id=? AND status='queued'").run(nowIso(), agentId);
+    db.prepare("UPDATE tasks SET status='draft',updated_at=? WHERE agent_id=? AND status IN ('queued','waiting_member') AND check_pending=0").run(nowIso(), agentId);
     db.prepare('DELETE FROM agents WHERE id=?').run(agentId);
     db.prepare('DELETE FROM app_settings WHERE key=?').run(`agent_mode:${agentId}`);
     if (!db.prepare('SELECT 1 FROM agents WHERE provider=?').get(agent.provider)) {

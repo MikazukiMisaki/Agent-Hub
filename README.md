@@ -6,6 +6,8 @@ Run a local team of coding agents from one dashboard. Describe a change, follow 
 
 Use **New GitHub project** to create a repository or publish a clean local repository. For existing GitHub repositories use **Connect project** and enable **Automatic delivery**. Submit a **New task** using **Team workflow**. After review, the service commits the reviewed files, pushes the task branch, opens a PR and checks GitHub results. **Accept & merge** merges the approved commit and closes the linked issue. **Send back to worker** runs another review cycle on the same PR. GitHub Issue intake and automatic dispatch are separate project settings.
 
+Set a **check command** in the project settings to run your tests before every review. Turn on **Automatic acceptance** to let a reviewer who did not write the work accept it and let Agent Hub write the commit. The overview shows who is working, on which step, for how long, and what is waiting for you. See [UPGRADE.md](UPGRADE.md) before replacing an earlier version. Agents that no CLI can start can still take part: open **work intake** on a manual agent, give it the package from the task and import its ZIP or patch.
+
 Licensed under [MIT](LICENSE). See [brand icon credits](public/icons/LICENSE.txt).
 
 ## 中文使用说明
@@ -55,7 +57,81 @@ npm start
 
 验收后，服务再次核对 PR 仓库、分支、提交 SHA 和检查结果。优先 squash 合并，仓库禁用时使用可用的合并方式。确认合并和关联 Issue 关闭后标记完成。网络异常会有限重试，服务重启可继续交付。若 GitHub 要求其他审核或存在冲突，在任务详情查看阻塞原因并重试。服务运行时可关闭浏览器。
 
-在 **Edit team** 中用 **Duplicate** 复制 CLI 成员，分别选择角色和模型，或输入自定义模型。**Team model** 仅对当前团队生效，留空沿用 Agent 设置，指定后不会切换到全局备用模型。人数包含主控和 Dispatcher，同一人兼任只计一次。首页显示实时工作阶段、模型和耗时。
+在 **Edit team** 中用 **Duplicate** 复制 CLI 成员，分别选择角色和模型，或输入自定义模型。**Team model** 仅对当前团队生效，留空沿用 Agent 设置，指定后不会切换到全局备用模型。人数包含主控和 Dispatcher，同一人兼任只计一次。
+
+## 总览：谁在工作
+
+总览页按紧急程度排列：
+
+- **谁在工作**：每个运行中的任务一行，显示成员、任务、第几步、耗时和最新一行输出。5 分钟没有新输出时会标出来。等待交稿的成员、排队和交付中的任务排在下面，附上在等什么。当前项目在前，其他项目和空闲成员可以折叠。
+- **需要你处理**：等你决定、失败或受阻的任务，直接写出原因。
+- **最近完成**：已完成的任务和验收人。
+
+最新一行输出只取成员说的话或正在修改的文件名，不显示命令参数和推理内容。
+
+## 自动验收
+
+项目设置里的 **自动验收** 默认关闭，需要先开启 **Plan, implement and review automatically**。开启之后：
+
+1. 由审核成员的结论决定是否验收。参与过编写的成员不能审核同一个任务，没有其他审核人时由没有参与编写的主控代为审核。
+2. 验收后 Agent Hub 自己提交，提交说明取自审核人给出的一句话摘要。成员自己做的提交会先还原成未提交的变更，文件不变。
+3. 没有开启 **Automatic delivery** 时，提交只留在任务分支上，不会合并到基线分支，也不需要 GitHub 仓库。开启之后，GitHub 检查通过就自动合并。
+4. 「人工审批」页列出每项成果由谁编写、由谁验收、检查结果和改动文件数。
+
+以下情况会停下来等你决定，不会自动放行：
+
+| 情况 | 说明 |
+| --- | --- |
+| 需要实机验收 | 新建任务时标注，或在任务详情里补上。任务说明或审核报告提到需要实机验收而没有标注时，同样会停下。页面会列出要做什么、要记录什么，验收时可以写下结果 |
+| 检查多次未通过 | 检查命令在自动返工用完之后仍然失败 |
+| 审核要求修改 | 自动返工用完之后仍然没有通过 |
+| 审核人意见不一致 | 对同一份成果的结论不同，包括文件没有变化、结论却从退回变成通过 |
+| 没有独立的审核人 | 团队里的审核成员都参与过编写，或者已停用 |
+
+审核之后文件又有变化时不会提交，需要重新审核。
+
+自动验收不改变成员的权限，也不会启动桌面应用或修改凭据。任务说明会提醒成员不要做这些事，但各 CLI 实际能做什么仍由它们自己的权限设置决定。
+
+## 审核前的自动检查
+
+在项目设置中填写 **审核前的检查命令**，例如 `npm ci && npm test`。执行成员完成后，Agent Hub 在任务工作区运行这条命令，按退出码决定下一步。
+
+- 退出码为 0：进入 QA 或审核。命令输出的末尾会写进协作消息，审核成员能看到。
+- 其他退出码或超时：带着输出退回执行成员，占用一次自动返工额度。额度用完后任务停在「需要修改」，等待你处理。单成员任务直接停在「需要修改」。
+- 并行流程在合并集成之后检查一次，各部分不单独检查。
+- 没有改动文件的报告任务不检查。检查之后文件或命令又有变化，审核前会重新检查。
+
+使用前请了解：
+
+- 命令由你在项目设置中填写。成员的输出、任务内容和 Issue 都不能修改它。
+- 命令会以你的 Windows 用户权限运行成员写的代码，不在各 CLI 的沙箱内。请只对信任的项目开启。默认为空，即关闭。
+- 每个任务都是新的 Worktree，没有 `node_modules` 之类的本地文件，所以命令要包含安装依赖的步骤。
+- 时间上限默认 10 分钟，可设 1 到 120 分钟。暂停任务会停止检查，恢复后只重新运行检查。
+- 检查过程生成的文件如果没有写进 `.gitignore`，会成为任务变更的一部分，协作消息会列出来。
+
+## 收件口：没有 CLI 的成员
+
+有些成员不能由 CLI 启动，例如只在网页或其他应用里工作的 Agent。它们可以作为人工成员加入团队，由你传递文件，成果走同样的检查和审核。
+
+1. 在 **Agent 团队** 新增或编辑成员，开启「人工接力模式」和「收件口」。升级前已有的人工成员默认关闭收件口。
+2. 把成员加入团队，角色选 Worker 或 Developer，并开启仓库写权限。团队流程会优先把实施阶段交给它，返工也回到它。规划、集成、QA 和审核仍由 CLI 成员完成。
+3. 任务到它手上时显示「等待交稿」。在任务详情下载工作包，里面有任务说明 `BRIEF.md` 和 `repo/` 下的当前文件。也可以只复制任务说明。
+4. 带回成果时三种方式任选：导入 ZIP、粘贴 `git diff` 格式的补丁，或者直接修改任务工作区。
+5. 在 **Git 变更** 里看过文件后，附上成员的报告交稿。
+
+交回的 ZIP 按下面的结构放文件：
+
+```text
+repo/…        新增或修改过的完整文件，按仓库路径存放
+REPORT.md     成员的报告，导入后自动填入
+DELETE.txt    需要删除的文件，每行一个路径，没有就省略
+```
+
+ZIP 上限 50 MB、5000 个文件，解压后 200 MB。路径越界、写入 `.git`、链接和加密文件都会被拒绝，被拒绝时工作区保持原样。`.gitignore` 忽略的文件会跳过并提示。最近一次导入可以撤销。仓库里用 `export-ignore` 标记的文件不会出现在工作包中。
+
+工作区里的换行符跟随 Git 的 `core.autocrlf` 设置。Windows 上开启转换时，打补丁和合并后的文件是 CRLF，提交到仓库的内容仍是 LF，不影响差异和审核。
+
+收件口只负责传递文件，不会联系成员，也不会读取它们的网页或账户。
 
 ## 手动交付
 
@@ -132,6 +208,9 @@ Qoder、ZCode 和 WorkBuddy 桌面版没有被当作 CLI 运行时。Qoder、ZCo
 - SQLite 持久化任务队列、事件记录、消息去重、失败重试上限、运行超时、暂停/恢复/取消和显式交接。
 - 每个任务独立 Git Worktree；并行任务由确定性队列调度。
 - GitHub Issue 和评论同步、PR 列表、审批后评论发布、按项目启用自动交付。
+- 审核前运行项目自己的检查命令，未通过时带着输出返工。
+- 可按项目开启自动验收：独立审核人验收，Agent Hub 提交，实机验收和有争议的情况留给你。
+- 没有 CLI 的成员通过工作包和 ZIP、补丁交稿。
 - 审批中心、运行日志、用量汇总、自然语言本地状态查询、深浅主题、中文 / English 切换与更易读的默认字号。
 - 本地 API 仅绑定 `127.0.0.1`；Agent Hub 不保存厂商 OAuth Token 或 API Key。
 

@@ -41,6 +41,7 @@ async function inspect({ project, task, cwd }) {
     .some(marker => existsSync(path.join(directory.trim(), marker)));
   const blocked = !name ? 'Check out a branch before making changes.'
     : task && ['running','queued'].includes(task.status) ? 'Wait for the agent to finish or pause the task.'
+    : task?.status === 'waiting_member' ? 'A member is working on this. Hand the work in or pause the task first.'
     : inProgress || files.some(f => f.conflict) ? 'Finish the current Git operation and resolve conflicts first.' : '';
   const stamps = [];
   for (let i = 0; i < files.length; i += 32) {
@@ -203,7 +204,34 @@ async function pullRequest(ctx, state, input, { repositoryName, command }, autom
   }
 }
 
-export async function publishReviewed(id, github = {repositoryName:githubName, command:gh}) {
+// Commits exactly the files that were accepted, on the task branch only. Running it again after a restart finds the commit.
+export async function commitReviewed(id, message) {
+  assertGitIdle(id);
+  const ctx = context('tasks',id);
+  const { task, cwd } = ctx;
+  busy.add(taskKey(id));
+  try {
+    const state = await inspect(ctx);
+    if (state.blocked) throw conflict(state.blocked);
+    if (state.branch !== task.branch) throw conflict('The checked-out branch does not match the task branch.');
+    const accepted = async () => {
+      const snapshot = await reviewSnapshot(cwd);
+      if (snapshot.tree !== task.delivery_tree) throw conflict('The files changed after they were accepted. Send the task back for a new review.');
+      return snapshot.head;
+    };
+    let head = await accepted();
+    if (head === task.delivery_head) {
+      const hash = await commit(ctx,state,message,'all');
+      recordEvent(id,'git_commit','Agent Hub',`Committed ${hash} on ${state.branch}.`);
+      head = await accepted();
+    }
+    const [tree,parents] = (await git(cwd,['show','-s','--format=%T%n%P',head])).trim().split('\n');
+    if (tree !== task.delivery_tree || parents?.trim() !== task.delivery_head) throw conflict('The commit does not match the accepted files. Check the task branch and its commit hooks.');
+    return { head };
+  } finally { busy.delete(taskKey(id)); }
+}
+
+export async function publishReviewed(id, github = {repositoryName:githubName, command:gh}, message = '') {
   assertGitIdle(id);
   const ctx = context('tasks',id);
   const { task } = ctx;
@@ -211,9 +239,9 @@ export async function publishReviewed(id, github = {repositoryName:githubName, c
   try {
     const state = await inspect(ctx);
     if (state.blocked) throw conflict(state.blocked);
-    const title = task.title.replace(/\s+/g,' ').trim().slice(0,240);
-    const body = `Independent review passed in Agent Hub.${task.issue_number ? `\n\nRefs #${task.issue_number}` : ''}`;
-    return await pullRequest(ctx,state,{title,body},github,true);
+    const title = message ? message.split('\n')[0] : task.title.replace(/\s+/g,' ').trim().slice(0,240);
+    const body = message ? message.split('\n').slice(2).join('\n') : `Independent review passed in Agent Hub.${task.issue_number ? `\n\nRefs #${task.issue_number}` : ''}`;
+    return await pullRequest(ctx,state,{title,body,message},github,true);
   } finally { busy.delete(taskKey(id)); }
 }
 

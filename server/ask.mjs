@@ -26,7 +26,7 @@ function snapshot(projectId, text) {
   const project = projectId ? db.prepare('SELECT name,auto_sync,auto_dispatch,auto_pipeline,auto_delivery,rework_limit FROM projects WHERE id=?').get(projectId) : null;
   if (projectId && !project) throw new Error('Project not found.');
   const counts = { draft: 0, queued: 0, running: 0, paused: 0, failed: 0, completed: 0, cancelled: 0,
-    changes_requested: 0, awaiting_review: 0, awaiting_approval: 0 };
+    changes_requested: 0, awaiting_review: 0, waiting_member: 0, awaiting_approval: 0 };
   for (const row of db.prepare(`SELECT status,COUNT(*) AS n FROM tasks WHERE (?='' OR project_id=?) GROUP BY status`)
     .all(projectId, projectId)) counts[row.status] = row.n;
   const pending = db.prepare(`SELECT COUNT(*) AS n FROM approvals a JOIN tasks t ON t.id=a.task_id
@@ -60,8 +60,8 @@ function localAnswer(data, query, en) {
   }
   const n = status => counts[status] || 0;
   const delivery = n('delivering') || n('delivery_failed') ? (en ? `\n${n('delivering')} delivering · ${n('delivery_failed')} deliveries blocked` : `\n交付中 ${n('delivering')} · 交付受阻 ${n('delivery_failed')}`) : '';
-  return (en ? `${scope} · ${n('completed')}/${total} completed\n${n('running')} running · ${n('queued')} queued · ${n('draft')} drafts · ${n('failed')} failed · ${n('changes_requested')} need changes · ${pending} pending approvals`
-    : `${scope} · 已完成 ${n('completed')}/${total}\n运行中 ${n('running')} · 排队 ${n('queued')} · 草稿 ${n('draft')} · 失败 ${n('failed')} · 待修改 ${n('changes_requested')} · 待审批 ${pending}`) + delivery;
+  return (en ? `${scope} · ${n('completed')}/${total} completed\n${n('running')} running · ${n('queued')} queued · ${n('waiting_member')} waiting for a member · ${n('draft')} drafts · ${n('failed')} failed · ${n('changes_requested')} need changes · ${pending} pending approvals`
+    : `${scope} · 已完成 ${n('completed')}/${total}\n运行中 ${n('running')} · 排队 ${n('queued')} · 等待交稿 ${n('waiting_member')} · 草稿 ${n('draft')} · 失败 ${n('failed')} · 待修改 ${n('changes_requested')} · 待审批 ${pending}`) + delivery;
 }
 
 function runModel(model, prompt, signal) {

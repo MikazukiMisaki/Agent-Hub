@@ -1,16 +1,20 @@
-import { spawn } from 'node:child_process';
+import { lastError, trackLine } from './progress.mjs';
+import { finalMessage, spawnAgent, stopChild } from './cli-io.mjs';
+export { finalMessage, spawnAgent, stopChild };
 import { randomUUID } from 'node:crypto';
-import { powershellArgs, runCommand } from './util.mjs';
-import { holdsStage, nextStep, substitute, teamPipeline } from './pipeline.mjs';
-import { changedFiles, untrackedEvidence, reviewSnapshot } from './git-tools.mjs';
+import { plainStderr, runCommand } from './util.mjs';
+import { authorsOf, autoAccepts, holdsStage, independentReviewer, nextStep, reworkTarget, substitute, teamPipeline } from './pipeline.mjs';
+import { acceptReviewed, changedSince, COMMIT_LINE, foldCommits, noteReviewerCheck, REVIEWER_LINES, reviewReports, SAFETY, sendToReview, stopForOwner, verdictsDiffer } from './acceptance.mjs';
+import { changedFiles, untrackedEvidence, reviewSnapshot, treeOf } from './git-tools.mjs';
 import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import { queueCheck } from './stages.mjs';
 import { createParts, parsePlan, planningContext } from './parallel.mjs';
 import { fitSections, isGenerated, splitDiff } from './evidence.mjs';
 import { stopOrphans } from './orphans.mjs';
 import { db, dataDir, newId, nowIso, recordEvent, parseJson } from './db.mjs';
 
-const running = new Map();
+export const running = new Map();
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGENT_HUB_RUN_TIMEOUT_MS || 30 * 60 * 1000);
 const MAX_OUTPUT = 120_000;
 const RETRY_DELAY_MS = Number(process.env.AGENT_HUB_RETRY_DELAY_MS || 30_000);
@@ -36,7 +40,10 @@ function buildPrompt(task, agent, project, messages, review = false, evidence = 
     review: 'Verify the actual files against the task, independently of the worker summary. End your report with a separate line containing exactly VERDICT: PASS or VERDICT: CHANGES_REQUESTED.',
   };
   const unattended = !review && ['', 'part', 'implement', 'integrate'].includes(task.stage || '') ? UNATTENDED[agent.provider] || '' : '';
-  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
+  const checked = project.check_command && !review && ['', 'implement', 'integrate'].includes(task.stage || '')
+    ? `\nAfter you finish, Agent Hub runs this check in the worktree and only a zero exit code goes on to review: ${project.check_command}` : '';
+  const automatic = autoAccepts(project) ? `${SAFETY}${['qa', 'review'].includes(task.stage) ? REVIEWER_LINES : ''}${task.stage === 'review' ? COMMIT_LINE : ''}${!task.stage && !review ? '\nLeave changes uncommitted for review.' : ''}` : '';
+  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}${checked}${automatic}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
 }
 
 // Nobody can answer a permission request during a run, and these CLIs end the run when one is refused.
@@ -53,11 +60,12 @@ Then end with one JSON block in this form:
 \`\`\`
 Waves run in order and each starts from the merged result of the one before. Parts in the same wave run at the same time and cannot see each other, so they must own separate paths. If the skeleton, shared types or dependency files do not exist yet, make the first wave a single part that creates them. Set "terminal" to true for a part that must run commands, such as a script, a build or tests, and give it to a worker that can run them. Then use as many workers at once as the work allows. Return {"waves":[]} if the task is too small to split.`;
 
-async function reviewEvidence(cwd, base) {
+async function reviewEvidence(cwd, base, reportAllowed = false) {
   const [files, diff] = await Promise.all([
     changedFiles(cwd),
     runCommand('git', ['diff', '--no-color', '--no-ext-diff', '--no-textconv', base || 'HEAD', '--'], { cwd }),
   ]);
+  if (!files.length && reportAllowed) return '\n\nThe worker changed no files, so the deliverable is the report in the handoff context above. Check it against the task and read the files it refers to.';
   if (!files.length) throw new Error('No working tree changes found for review.');
   const added = files.filter(file => file.code === '??' && !isGenerated(file.path)).slice(0, 40);
   const previews = await Promise.all(added.map(async file => ({ path: file.path,
@@ -102,18 +110,6 @@ export function commandSpec(agent, prompt, worktree, review, canWrite) {
   }
 }
 
-export function spawnAgent(command, args, cwd, env) {
-  if (process.platform === 'win32') {
-    return spawn('powershell.exe', powershellArgs(command, args, env.AGENT_HUB_LOAD_PS_PROFILE === '1'), {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-  }
-  return spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-}
-
 export function getRunningRun(taskId) {
   return running.get(taskId) || null;
 }
@@ -141,14 +137,6 @@ export function stopRun(taskId, reason = 'Operator stopped the run') {
   stopChild(entry.child);
   entry.reason = reason;
   return true;
-}
-
-export function stopChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === 'win32' && child.pid) {
-    const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    killer.on('error', () => child.kill('SIGTERM'));
-  } else child.kill('SIGTERM');
 }
 
 function geminiResult(output) {
@@ -180,53 +168,6 @@ function geminiResult(output) {
   return { text, usage };
 }
 
-export function finalMessage(provider, output) {
-  const messages = [];
-  let usage = null;
-  let error = '';
-  let model = '';
-  for (const line of output.split(/\r?\n/)) {
-    try {
-      const event = JSON.parse(line);
-      if (event.subtype === 'init' && typeof event.model === 'string') model = event.model;
-      if (event.type === 'error' || event.is_error || event.type === 'result' && event.subtype?.startsWith('error')) {
-        error = String(event.error?.data?.message || event.error?.message || event.message || event.result || 'CLI reported an error.').slice(0, 500);
-      }
-      if (provider === 'codex') {
-        if (event.type === 'item.completed' && event.item?.type === 'agent_message') messages.push(event.item.text || '');
-        if (event.type === 'turn.failed') error = String(event.error?.message || 'Codex could not complete the turn.').slice(0, 500);
-        // Codex also reports recoverable problems as errors. A completed turn supersedes them.
-        if (event.type === 'turn.completed') {
-          error = '';
-          usage = event.usage || usage;
-        }
-      } else if (provider === 'antigravity') {
-        if (event.event === 'init' && event.init?.model) model = event.init.model;
-        if (event.event === 'result' && event.result?.status && event.result.status !== 'SUCCESS') error = `Antigravity returned ${event.result.status}.`;
-        if (event.event === 'result' && event.result?.response) messages.push(event.result.response);
-        if (event.event === 'result' && event.result?.usage) usage = event.result.usage;
-      } else if (provider === 'opencode') {
-        if (event.type === 'text' && event.part?.text) messages.push(event.part.text);
-        if (event.part?.type === 'step-finish' && event.part.tokens) {
-          usage = { input_tokens: (usage?.input_tokens || 0) + event.part.tokens.input, output_tokens: (usage?.output_tokens || 0) + event.part.tokens.output };
-        }
-      } else if (provider === 'grok') {
-        if (event.type === 'result' && typeof event.result === 'string') messages.push(event.result);
-        if (event.type === 'result' && event.result?.response) messages.push(event.result.response);
-        if (event.type === 'result' && event.usage) usage = event.usage;
-      } else if (event.type === 'result' && event.result) {
-        messages.push(typeof event.result === 'string' ? event.result : JSON.stringify(event.result));
-        usage = event.usage || usage;
-        const cost = event._meta?.['codebuddy.ai/sessionCost']?.total;
-        if (cost) usage = { ...cost.usage, credits: cost.credits };
-      }
-    } catch { /* CLI may emit normal text alongside JSON events */ }
-  }
-  const text = messages.join('\n').trim();
-  if (!text && ['antigravity','opencode', 'workbuddy', 'grok'].includes(provider)) error ||= 'CLI did not return a complete response.';
-  return { text: text || (error ? '' : output.trim()), usage, error, model };
-}
-
 export async function runAgent({ taskId, agentId, review = false, emit, modelOverride = '', fallbackAttempt = false }) {
   const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
   if (!task) throw new Error('找不到任务');
@@ -243,10 +184,13 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   if (!task.worktree || !task.branch) throw new Error('任务尚未初始化 Worktree');
 
   const messages = db.prepare('SELECT sender,recipient,body FROM messages WHERE task_id=? ORDER BY created_at ASC').all(taskId);
-  const snapshot = project.auto_delivery && ['qa','review'].includes(task.stage) ? await reviewSnapshot(task.worktree) : null;
+  const automatic = autoAccepts(project);
+  const snapshot = (project.auto_delivery || automatic) && ['qa','review'].includes(task.stage) ? await reviewSnapshot(task.worktree) : null;
   if (snapshot && snapshot.head !== (task.delivery_head || task.base_sha)) throw new Error('Unexpected commits on the task branch. Check the branch history before delivery.');
   if (snapshot && task.stage === 'review' && task.delivery_tree && task.delivery_tree !== snapshot.tree) throw new Error('Files changed after QA. Run the workflow again.');
-  const evidence = ['qa', 'review'].includes(task.stage) ? await reviewEvidence(task.worktree, task.base_sha) : '';
+  if (automatic && ['qa','review'].includes(task.stage) && authorsOf(taskId).has(agent.id)) throw new Error(`${agent.name} worked on this task and cannot review it.`);
+  const reportOnly = automatic && !db.prepare("SELECT 1 FROM runs WHERE task_id=? AND stage IN ('implement','integrate') AND status='completed'").get(taskId);
+  const evidence = ['qa', 'review'].includes(task.stage) ? await reviewEvidence(task.worktree, task.base_sha, reportOnly) : '';
   const planning = task.stage === 'plan' && task.parallel ? await planningContext(task.worktree, teamPipeline(project.team_id).workers) : '';
   if (evidence || planning) {
     const current = db.prepare('SELECT status,agent_id FROM tasks WHERE id=?').get(taskId);
@@ -299,6 +243,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     }
     entry.output = (entry.output + text).slice(-MAX_OUTPUT);
     if (text.trim()) {
+      if (stream === 'stdout') trackLine(entry, entry.output, emit, { taskId, runId });
       db.prepare('UPDATE runs SET output=? WHERE id=?').run(entry.output, runId);
       emit?.('run.output', { taskId, runId, stream, text });
     }
@@ -313,6 +258,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     child.stdin.end(spec.stdin ?? undefined);
   }).finally(() => {
     clearTimeout(timeout);
+    clearTimeout(entry.lineTimer);
     if (promptFile) try { unlinkSync(promptFile); } catch { /* removed already */ }
   });
   const parsed = agent.provider === 'gemini' ? geminiResult(stdout || entry.output) : finalMessage(agent.provider, stdout || entry.output);
@@ -323,6 +269,8 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   let nextStage;
   let rejectionTarget;
   let revise = false;
+  let check = '';
+  let toReview = false, accepting = false, verdict = '', files = 0, policy = project;
   if (task.stage && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
     try {
       if (!parsed.text) throw new Error('The agent returned no handoff.');
@@ -330,26 +278,52 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
         const changes = await runCommand('git', ['status', '--porcelain'], { cwd: task.worktree });
         if (!changes.stdout) throw new Error('Worker produced no file changes. Inspect the output before retrying.');
       }
-      const policy = db.prepare('SELECT team_id,auto_pipeline,rework_limit,auto_delivery FROM projects WHERE id=?').get(project.id);
-      if (policy.auto_delivery !== project.auto_delivery) throw new Error('Delivery settings changed. Retry this stage.');
+      policy = db.prepare('SELECT id,team_id,auto_pipeline,rework_limit,auto_delivery,auto_accept,check_command FROM projects WHERE id=?').get(project.id);
+      const auto = autoAccepts(policy);
+      if (policy.auto_delivery !== project.auto_delivery || auto !== automatic) throw new Error('Delivery settings changed. Retry this stage.');
       const team = teamPipeline(policy.team_id);
-      if (!holdsStage(team, task.stage, agent.id)) throw new Error('Team roles changed. Check the workflow and reassign this task.');
+      if (!holdsStage(team, task.stage, agent.id, auto)) throw new Error('Team roles changed. Check the workflow and reassign this task.');
       if (task.stage === 'plan' && task.parallel) parts = parsePlan(parsed.text, team.workers);
       const step = parts || task.stage === 'part' ? {} : nextStep({ stage: task.stage, text: parsed.text, hasQA: !!team.qa,
         reworks: task.rework_count, limit: policy.auto_pipeline ? policy.rework_limit : 0 });
-      if (step.hold) rejectionTarget = team.implement;
+      if (['qa', 'review'].includes(task.stage)) verdict = step.hold || step.revise ? 'CHANGES_REQUESTED' : 'PASS';
+      if (step.hold) rejectionTarget = reworkTarget(team, taskId, policy);
       nextStage = step.next;
       revise = !!step.revise;
-      if (nextStage) next = team[nextStage];
+      if (nextStage) next = revise ? null : team[nextStage];
+      if (revise) ({ agent: next, stage: nextStage } = reworkTarget(team, taskId, policy));
+      if (next && ['implement', 'integrate'].includes(task.stage)) check = policy.check_command;
+      if (auto) {
+        if (['implement', 'integrate'].includes(task.stage)) {
+          await foldCommits(task);
+          toReview = !check;
+        } else if (task.stage === 'qa' && !revise && !rejectionTarget) next = independentReviewer(team, taskId, 'review')?.agent;
+        accepting = !!step.approval;
+        if (['qa', 'review'].includes(task.stage)) {
+          if ((await reviewSnapshot(task.worktree)).tree !== snapshot.tree) throw new Error('Files changed during the review. Run the review again.');
+          files = (await changedSince(task, snapshot.tree)).length;
+        }
+      }
     } catch (error) {
       workflowError = error.message;
       unclear = ['UNCLEAR_VERDICT', 'UNCLEAR_PLAN'].includes(error.code);
     }
   }
+  if (!task.stage && !review && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
+    // A single run without file changes is a report, so there is nothing to check.
+    policy = db.prepare('SELECT * FROM projects WHERE id=?').get(project.id);
+    const command = policy.check_command;
+    toReview = autoAccepts(policy);
+    if (toReview) await foldCommits(task).catch(error => { workflowError = error.message; });
+    if (command && !workflowError) {
+      const changed = async () => (await reviewSnapshot(task.worktree)).tree !== await treeOf(task.worktree, task.base_sha || 'HEAD');
+      if (await changed().catch(() => true)) { check = command; toReview = false; }
+    }
+  }
   running.delete(taskId);
   const finalAt = nowIso();
   const ok = result.code === 0 && !entry.stopped && !parsed.error && !inputError && !workflowError;
-  const publish = snapshot && task.stage === 'review' && !next && !rejectionTarget;
+  const publish = snapshot && !accepting && project.auto_delivery && task.stage === 'review' && !next && !rejectionTarget;
   const fallback = !ok && !workflowError && !entry.stopped && !fallbackAttempt && !membership?.model_override && agent.fallback_model;
   const transient = !workflowError && !result.error && TRANSIENT.test(`${parsed.error || ''}\n${stderr}`);
   // A standalone review has no stage, so the queue could not restart it as a review.
@@ -358,32 +332,39 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   // One worker without quota must not stop a parallel task after the parts are done.
   const replaceable = !ok && !entry.stopped && !fallback && !retry && task.parallel && ['implement', 'integrate'].includes(task.stage);
   const finalStatus = entry.cancelled ? 'cancelled' : entry.stopped ? 'paused' : retry ? 'queued' : !ok ? 'failed'
-    : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
+    : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : check || next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
   const tail = result.error ? `启动失败：${result.error.message}` : entry.stopped ? entry.reason : [
-    workflowError || parsed.error || inputError?.message, result.code !== 0 ? `Process exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}` : '',
+    workflowError || parsed.error || inputError?.message || (result.code !== 0 && lastError(plainStderr(stderr))), result.code !== 0 ? `Process exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}` : '',
   ].filter(Boolean).join(' · ');
   if (tail) entry.output = `${entry.output}\n${tail}`.slice(-MAX_OUTPUT);
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('UPDATE runs SET status=?,exit_code=?,output=?,usage_json=?,finished_at=?,model=? WHERE id=?')
       .run(entry.cancelled || entry.stopped ? 'stopped' : ok ? 'completed' : 'failed', result.code, entry.output, JSON.stringify(parsed.usage || {}), finalAt, parsed.model || runAgentConfig.model || 'CLI default', runId);
+    if (ok && verdict) db.prepare('UPDATE runs SET verdict=?,tree=? WHERE id=?').run(verdict, snapshot?.tree || '', runId);
     db.prepare('UPDATE tasks SET status=?,progress=?,updated_at=? WHERE id=?')
       .run(finalStatus, ok ? (parts ? 20 : task.stage === 'part' ? 100 : review ? 92 : 82) : task.progress, finalAt, taskId);
     if (ok) {
       const summary = parsed.text.slice(-18_000) || `${agent.name} 已结束运行。`;
       db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
-        .run(newId(), taskId, agent.name, next?.name || rejectionTarget?.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
+        .run(newId(), taskId, agent.name, check || toReview ? 'team' : next?.name || rejectionTarget?.agent.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
+      if (automatic && verdict) noteReviewerCheck(taskId, parsed.text, agent.name);
       if (parts) createParts(task, parts, finalAt);
       else if (task.stage === 'part') recordEvent(taskId, 'part_finished', agent.name, 'Part finished. Waiting to be merged.');
+      else if (check) queueCheck(taskId, check);
+      else if (toReview) sendToReview(task, policy, agent.name);
+      else if (accepting) acceptReviewed({ task, project: policy, reviewer: agent, snapshot, files, report: parsed.text });
       else if (next) {
         db.prepare('UPDATE tasks SET delivery_tree=? WHERE id=?').run(nextStage === 'review' ? snapshot?.tree || '' : '',taskId);
         db.prepare('UPDATE tasks SET stage=?,agent_id=?,attempts=0,progress=?,rework_count=rework_count+? WHERE id=?')
-          .run(nextStage, next.id, nextStage === 'implement' ? 25 : 82, Number(revise), taskId);
+          .run(nextStage, next.id, revise || nextStage === 'implement' ? 25 : 82, Number(revise), taskId);
         if (revise) recordEvent(taskId, 'auto_rework', agent.name, `Automatic revision ${task.rework_count + 1} requested by ${task.stage}.`);
         recordEvent(taskId, 'handoff', agent.name, `Handed off to ${next.name} (${nextStage}).`);
       } else if (rejectionTarget) {
-        db.prepare("UPDATE tasks SET stage='implement',agent_id=?,progress=25 WHERE id=?").run(rejectionTarget.id, taskId);
+        db.prepare('UPDATE tasks SET stage=?,agent_id=?,progress=25,stop_reason=? WHERE id=?')
+          .run(rejectionTarget.stage, rejectionTarget.agent.id, automatic ? 'review_rejected' : '', taskId);
         recordEvent(taskId, 'review_changes_requested', agent.name, 'Reviewer requested changes.');
+        if (automatic && verdictsDiffer(taskId, snapshot.tree)) stopForOwner(task, { reason: 'reviewers_disagree', body: reviewReports(taskId, snapshot.tree), tree: snapshot.tree, files });
       } else if (publish) {
         db.prepare(`UPDATE tasks SET delivery_state='publish',delivery_head=?,delivery_tree=?,delivery_attempts=0,retry_at='',delivery_error='' WHERE id=?`)
           .run(snapshot.head,snapshot.tree,taskId);
