@@ -18,8 +18,10 @@ import { adapterTimeoutMs, stopRun } from './adapters.mjs';
 import { askHub, askSettings, saveAskSettings, stopQuestions } from './ask.mjs';
 import { codexModels, codeBuddyModels } from './models.mjs';
 import { githubDefaults, newGitHubProject } from './new-project.mjs';
+import { setOwnerCheck } from './acceptance.mjs';
 import { retryDelivery, finishAccepted, finishReport, reviseBlockedDelivery } from './delivery.mjs';
 
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(root, '../public');
 const port = Number(process.env.AGENT_HUB_PORT || 4317);
@@ -217,7 +219,7 @@ async function scanSystem() {
     } else if (tools.opencode.available) {
       tools.opencode.model_status = 'database_error';
       const error = opencodeModels.reason;
-      const raw = `${error.stderr || ''} ${error.stdout || ''} ${error.message || ''}`;
+      const raw = [...new Set([error.stderr, error.stdout, error.message])].filter(Boolean).join(' ');
       tools.opencode.model_error = raw.includes('Database is not empty and has no session table')
         ? 'OpenCode 本地数据库缺少 session 表。模型发现暂不可用。'
         : raw.replace(/<Objs[\s\S]*$/i, '').replace(/\u001b\[[0-9;]*m/g, '').replace(/\s+/g, ' ').trim().slice(0, 180);
@@ -329,7 +331,7 @@ async function api(req, res, url) {
 
   if (method === 'GET' && pathname === '/api/health') {
     const tools = await scanSystem();
-    return sendJson(res, 200, { ok: true, name: 'Agent Hub', version: '0.2.0', node: process.version, dataDir, runTimeout: adapterTimeoutMs, tools, usage: usageSummary() });
+    return sendJson(res, 200, { ok: true, name: 'Agent Hub', version, node: process.version, dataDir, runTimeout: adapterTimeoutMs, tools, usage: usageSummary() });
   }
   if (method === 'GET' && pathname === '/api/overview') return sendJson(res, 200, { ...getOverview(), usage: usageSummary() });
   if (['tasks','projects'].includes(segments[1]) && segments[2] && segments[3] === 'git') {
@@ -386,6 +388,11 @@ async function api(req, res, url) {
     if (method === 'POST' && segments[3] === 'reassign') return sendJson(res, 200, reassignTask(id, body.agent_id));
     if (method === 'POST' && segments[3] === 'handoff') return sendJson(res, 200, handoffTask(id, body));
     if (method === 'POST' && segments[3] === 'review') return sendJson(res, 202, startReview(id, body.agent_id));
+    if (method === 'POST' && segments[3] === 'owner-check') {
+      setOwnerCheck(id, body);
+      broadcast('task.updated', { taskId: id });
+      return sendJson(res, 200, getTask(id));
+    }
     if (method === 'POST' && segments[3] === 'messages') return sendJson(res, 201, addMessage(id, body));
     if (method === 'POST' && segments[3] === 'publish') return sendJson(res, 201, requestGitHubComment(id));
     if (method === 'POST' && ['retry-delivery','finish-delivery','revise-delivery','finish-report'].includes(segments[3])) {

@@ -1,8 +1,10 @@
+import { lastError, trackLine } from './progress.mjs';
 import { finalMessage, spawnAgent, stopChild } from './cli-io.mjs';
 export { finalMessage, spawnAgent, stopChild };
 import { randomUUID } from 'node:crypto';
-import { runCommand } from './util.mjs';
-import { holdsStage, lastWorker, nextStep, substitute, teamPipeline } from './pipeline.mjs';
+import { plainStderr, runCommand } from './util.mjs';
+import { authorsOf, autoAccepts, holdsStage, independentReviewer, nextStep, reworkTarget, substitute, teamPipeline } from './pipeline.mjs';
+import { acceptReviewed, changedSince, COMMIT_LINE, foldCommits, noteReviewerCheck, REVIEWER_LINES, reviewReports, SAFETY, sendToReview, stopForOwner, verdictsDiffer } from './acceptance.mjs';
 import { changedFiles, untrackedEvidence, reviewSnapshot, treeOf } from './git-tools.mjs';
 import { mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
@@ -40,7 +42,8 @@ function buildPrompt(task, agent, project, messages, review = false, evidence = 
   const unattended = !review && ['', 'part', 'implement', 'integrate'].includes(task.stage || '') ? UNATTENDED[agent.provider] || '' : '';
   const checked = project.check_command && !review && ['', 'implement', 'integrate'].includes(task.stage || '')
     ? `\nAfter you finish, Agent Hub runs this check in the worktree and only a zero exit code goes on to review: ${project.check_command}` : '';
-  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}${checked}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
+  const automatic = autoAccepts(project) ? `${SAFETY}${['qa', 'review'].includes(task.stage) ? REVIEWER_LINES : ''}${task.stage === 'review' ? COMMIT_LINE : ''}${!task.stage && !review ? '\nLeave changes uncommitted for review.' : ''}` : '';
+  return `${prefix}${parallelPlan ? PARALLEL_PLAN : instructions[task.stage] || ''}${unattended}${checked}${automatic}\nProject: ${project.name}\nTask: ${task.title}\n\n${requirements}${task.description}${conversation ? `\n\nTeam handoff context:${conversation}` : ''}${evidence}`;
 }
 
 // Nobody can answer a permission request during a run, and these CLIs end the run when one is refused.
@@ -57,11 +60,12 @@ Then end with one JSON block in this form:
 \`\`\`
 Waves run in order and each starts from the merged result of the one before. Parts in the same wave run at the same time and cannot see each other, so they must own separate paths. If the skeleton, shared types or dependency files do not exist yet, make the first wave a single part that creates them. Set "terminal" to true for a part that must run commands, such as a script, a build or tests, and give it to a worker that can run them. Then use as many workers at once as the work allows. Return {"waves":[]} if the task is too small to split.`;
 
-async function reviewEvidence(cwd, base) {
+async function reviewEvidence(cwd, base, reportAllowed = false) {
   const [files, diff] = await Promise.all([
     changedFiles(cwd),
     runCommand('git', ['diff', '--no-color', '--no-ext-diff', '--no-textconv', base || 'HEAD', '--'], { cwd }),
   ]);
+  if (!files.length && reportAllowed) return '\n\nThe worker changed no files, so the deliverable is the report in the handoff context above. Check it against the task and read the files it refers to.';
   if (!files.length) throw new Error('No working tree changes found for review.');
   const added = files.filter(file => file.code === '??' && !isGenerated(file.path)).slice(0, 40);
   const previews = await Promise.all(added.map(async file => ({ path: file.path,
@@ -180,10 +184,13 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   if (!task.worktree || !task.branch) throw new Error('任务尚未初始化 Worktree');
 
   const messages = db.prepare('SELECT sender,recipient,body FROM messages WHERE task_id=? ORDER BY created_at ASC').all(taskId);
-  const snapshot = project.auto_delivery && ['qa','review'].includes(task.stage) ? await reviewSnapshot(task.worktree) : null;
+  const automatic = autoAccepts(project);
+  const snapshot = (project.auto_delivery || automatic) && ['qa','review'].includes(task.stage) ? await reviewSnapshot(task.worktree) : null;
   if (snapshot && snapshot.head !== (task.delivery_head || task.base_sha)) throw new Error('Unexpected commits on the task branch. Check the branch history before delivery.');
   if (snapshot && task.stage === 'review' && task.delivery_tree && task.delivery_tree !== snapshot.tree) throw new Error('Files changed after QA. Run the workflow again.');
-  const evidence = ['qa', 'review'].includes(task.stage) ? await reviewEvidence(task.worktree, task.base_sha) : '';
+  if (automatic && ['qa','review'].includes(task.stage) && authorsOf(taskId).has(agent.id)) throw new Error(`${agent.name} worked on this task and cannot review it.`);
+  const reportOnly = automatic && !db.prepare("SELECT 1 FROM runs WHERE task_id=? AND stage IN ('implement','integrate') AND status='completed'").get(taskId);
+  const evidence = ['qa', 'review'].includes(task.stage) ? await reviewEvidence(task.worktree, task.base_sha, reportOnly) : '';
   const planning = task.stage === 'plan' && task.parallel ? await planningContext(task.worktree, teamPipeline(project.team_id).workers) : '';
   if (evidence || planning) {
     const current = db.prepare('SELECT status,agent_id FROM tasks WHERE id=?').get(taskId);
@@ -236,6 +243,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     }
     entry.output = (entry.output + text).slice(-MAX_OUTPUT);
     if (text.trim()) {
+      if (stream === 'stdout') trackLine(entry, entry.output, emit, { taskId, runId });
       db.prepare('UPDATE runs SET output=? WHERE id=?').run(entry.output, runId);
       emit?.('run.output', { taskId, runId, stream, text });
     }
@@ -250,6 +258,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
     child.stdin.end(spec.stdin ?? undefined);
   }).finally(() => {
     clearTimeout(timeout);
+    clearTimeout(entry.lineTimer);
     if (promptFile) try { unlinkSync(promptFile); } catch { /* removed already */ }
   });
   const parsed = agent.provider === 'gemini' ? geminiResult(stdout || entry.output) : finalMessage(agent.provider, stdout || entry.output);
@@ -261,6 +270,7 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   let rejectionTarget;
   let revise = false;
   let check = '';
+  let toReview = false, accepting = false, verdict = '', files = 0, policy = project;
   if (task.stage && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
     try {
       if (!parsed.text) throw new Error('The agent returned no handoff.');
@@ -268,18 +278,32 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
         const changes = await runCommand('git', ['status', '--porcelain'], { cwd: task.worktree });
         if (!changes.stdout) throw new Error('Worker produced no file changes. Inspect the output before retrying.');
       }
-      const policy = db.prepare('SELECT team_id,auto_pipeline,rework_limit,auto_delivery,check_command FROM projects WHERE id=?').get(project.id);
-      if (policy.auto_delivery !== project.auto_delivery) throw new Error('Delivery settings changed. Retry this stage.');
+      policy = db.prepare('SELECT id,team_id,auto_pipeline,rework_limit,auto_delivery,auto_accept,check_command FROM projects WHERE id=?').get(project.id);
+      const auto = autoAccepts(policy);
+      if (policy.auto_delivery !== project.auto_delivery || auto !== automatic) throw new Error('Delivery settings changed. Retry this stage.');
       const team = teamPipeline(policy.team_id);
-      if (!holdsStage(team, task.stage, agent.id)) throw new Error('Team roles changed. Check the workflow and reassign this task.');
+      if (!holdsStage(team, task.stage, agent.id, auto)) throw new Error('Team roles changed. Check the workflow and reassign this task.');
       if (task.stage === 'plan' && task.parallel) parts = parsePlan(parsed.text, team.workers);
       const step = parts || task.stage === 'part' ? {} : nextStep({ stage: task.stage, text: parsed.text, hasQA: !!team.qa,
         reworks: task.rework_count, limit: policy.auto_pipeline ? policy.rework_limit : 0 });
-      if (step.hold) rejectionTarget = lastWorker(team, taskId);
+      if (['qa', 'review'].includes(task.stage)) verdict = step.hold || step.revise ? 'CHANGES_REQUESTED' : 'PASS';
+      if (step.hold) rejectionTarget = reworkTarget(team, taskId, policy);
       nextStage = step.next;
       revise = !!step.revise;
-      if (nextStage) next = revise ? lastWorker(team, taskId) : team[nextStage];
+      if (nextStage) next = revise ? null : team[nextStage];
+      if (revise) ({ agent: next, stage: nextStage } = reworkTarget(team, taskId, policy));
       if (next && ['implement', 'integrate'].includes(task.stage)) check = policy.check_command;
+      if (auto) {
+        if (['implement', 'integrate'].includes(task.stage)) {
+          await foldCommits(task);
+          toReview = !check;
+        } else if (task.stage === 'qa' && !revise && !rejectionTarget) next = independentReviewer(team, taskId, 'review')?.agent;
+        accepting = !!step.approval;
+        if (['qa', 'review'].includes(task.stage)) {
+          if ((await reviewSnapshot(task.worktree)).tree !== snapshot.tree) throw new Error('Files changed during the review. Run the review again.');
+          files = (await changedSince(task, snapshot.tree)).length;
+        }
+      }
     } catch (error) {
       workflowError = error.message;
       unclear = ['UNCLEAR_VERDICT', 'UNCLEAR_PLAN'].includes(error.code);
@@ -287,16 +311,19 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   }
   if (!task.stage && !review && result.code === 0 && !parsed.error && !entry.stopped && !inputError) {
     // A single run without file changes is a report, so there is nothing to check.
-    const command = db.prepare('SELECT check_command FROM projects WHERE id=?').get(project.id).check_command;
-    if (command) {
+    policy = db.prepare('SELECT * FROM projects WHERE id=?').get(project.id);
+    const command = policy.check_command;
+    toReview = autoAccepts(policy);
+    if (toReview) await foldCommits(task).catch(error => { workflowError = error.message; });
+    if (command && !workflowError) {
       const changed = async () => (await reviewSnapshot(task.worktree)).tree !== await treeOf(task.worktree, task.base_sha || 'HEAD');
-      if (await changed().catch(() => true)) check = command;
+      if (await changed().catch(() => true)) { check = command; toReview = false; }
     }
   }
   running.delete(taskId);
   const finalAt = nowIso();
   const ok = result.code === 0 && !entry.stopped && !parsed.error && !inputError && !workflowError;
-  const publish = snapshot && task.stage === 'review' && !next && !rejectionTarget;
+  const publish = snapshot && !accepting && project.auto_delivery && task.stage === 'review' && !next && !rejectionTarget;
   const fallback = !ok && !workflowError && !entry.stopped && !fallbackAttempt && !membership?.model_override && agent.fallback_model;
   const transient = !workflowError && !result.error && TRANSIENT.test(`${parsed.error || ''}\n${stderr}`);
   // A standalone review has no stage, so the queue could not restart it as a review.
@@ -307,31 +334,37 @@ export async function runAgent({ taskId, agentId, review = false, emit, modelOve
   const finalStatus = entry.cancelled ? 'cancelled' : entry.stopped ? 'paused' : retry ? 'queued' : !ok ? 'failed'
     : parts ? 'waiting_parts' : task.stage === 'part' ? 'completed' : check || next ? 'queued' : rejectionTarget ? 'changes_requested' : publish ? 'delivering' : review ? 'awaiting_approval' : 'awaiting_review';
   const tail = result.error ? `启动失败：${result.error.message}` : entry.stopped ? entry.reason : [
-    workflowError || parsed.error || inputError?.message, result.code !== 0 ? `Process exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}` : '',
+    workflowError || parsed.error || inputError?.message || (result.code !== 0 && lastError(plainStderr(stderr))), result.code !== 0 ? `Process exit code ${result.code}${result.signal ? ` (${result.signal})` : ''}` : '',
   ].filter(Boolean).join(' · ');
   if (tail) entry.output = `${entry.output}\n${tail}`.slice(-MAX_OUTPUT);
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('UPDATE runs SET status=?,exit_code=?,output=?,usage_json=?,finished_at=?,model=? WHERE id=?')
       .run(entry.cancelled || entry.stopped ? 'stopped' : ok ? 'completed' : 'failed', result.code, entry.output, JSON.stringify(parsed.usage || {}), finalAt, parsed.model || runAgentConfig.model || 'CLI default', runId);
+    if (ok && verdict) db.prepare('UPDATE runs SET verdict=?,tree=? WHERE id=?').run(verdict, snapshot?.tree || '', runId);
     db.prepare('UPDATE tasks SET status=?,progress=?,updated_at=? WHERE id=?')
       .run(finalStatus, ok ? (parts ? 20 : task.stage === 'part' ? 100 : review ? 92 : 82) : task.progress, finalAt, taskId);
     if (ok) {
       const summary = parsed.text.slice(-18_000) || `${agent.name} 已结束运行。`;
       db.prepare('INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)')
-        .run(newId(), taskId, agent.name, check ? 'team' : next?.name || rejectionTarget?.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
+        .run(newId(), taskId, agent.name, check || toReview ? 'team' : next?.name || rejectionTarget?.agent.name || (parts || task.stage === 'part' ? 'team' : 'Human Owner'), summary, finalAt);
+      if (automatic && verdict) noteReviewerCheck(taskId, parsed.text, agent.name);
       if (parts) createParts(task, parts, finalAt);
       else if (task.stage === 'part') recordEvent(taskId, 'part_finished', agent.name, 'Part finished. Waiting to be merged.');
       else if (check) queueCheck(taskId, check);
+      else if (toReview) sendToReview(task, policy, agent.name);
+      else if (accepting) acceptReviewed({ task, project: policy, reviewer: agent, snapshot, files, report: parsed.text });
       else if (next) {
         db.prepare('UPDATE tasks SET delivery_tree=? WHERE id=?').run(nextStage === 'review' ? snapshot?.tree || '' : '',taskId);
         db.prepare('UPDATE tasks SET stage=?,agent_id=?,attempts=0,progress=?,rework_count=rework_count+? WHERE id=?')
-          .run(nextStage, next.id, nextStage === 'implement' ? 25 : 82, Number(revise), taskId);
+          .run(nextStage, next.id, revise || nextStage === 'implement' ? 25 : 82, Number(revise), taskId);
         if (revise) recordEvent(taskId, 'auto_rework', agent.name, `Automatic revision ${task.rework_count + 1} requested by ${task.stage}.`);
         recordEvent(taskId, 'handoff', agent.name, `Handed off to ${next.name} (${nextStage}).`);
       } else if (rejectionTarget) {
-        db.prepare("UPDATE tasks SET stage='implement',agent_id=?,progress=25 WHERE id=?").run(rejectionTarget.id, taskId);
+        db.prepare('UPDATE tasks SET stage=?,agent_id=?,progress=25,stop_reason=? WHERE id=?')
+          .run(rejectionTarget.stage, rejectionTarget.agent.id, automatic ? 'review_rejected' : '', taskId);
         recordEvent(taskId, 'review_changes_requested', agent.name, 'Reviewer requested changes.');
+        if (automatic && verdictsDiffer(taskId, snapshot.tree)) stopForOwner(task, { reason: 'reviewers_disagree', body: reviewReports(taskId, snapshot.tree), tree: snapshot.tree, files });
       } else if (publish) {
         db.prepare(`UPDATE tasks SET delivery_state='publish',delivery_head=?,delivery_tree=?,delivery_attempts=0,retry_at='',delivery_error='' WHERE id=?`)
           .run(snapshot.head,snapshot.tree,taskId);

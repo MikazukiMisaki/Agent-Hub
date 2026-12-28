@@ -58,7 +58,9 @@ async function until(id, status) {
 }
 
 // The columns that version 0.1 did not have yet.
-const added = { agents: ['intake'], projects: ['check_command', 'check_timeout'], tasks: ['check_pending', 'check_tree', 'intake_head', 'intake_undo', 'intake_report'] };
+const added = { agents: ['intake'], projects: ['check_command', 'check_timeout', 'auto_accept'],
+  tasks: ['check_pending', 'check_tree', 'intake_head', 'intake_undo', 'intake_report', 'owner_check', 'owner_steps', 'owner_record', 'owner_check_from', 'stop_reason', 'commit_subject'],
+  approvals: ['decided_by', 'evidence', 'reason', 'tree', 'note'], runs: ['verdict', 'tree'] };
 
 test('a database from the previous version opens with its data, and the hand-in works over HTTP', async () => {
   mkdirSync(repo);
@@ -86,6 +88,11 @@ test('a database from the previous version opens with its data, and the hand-in 
   const saved = (await call('GET', '/api/projects')).json.find(item => item.id === project.id);
   assert.equal(saved.check_command, '');
   assert.equal(saved.check_timeout, 10);
+  assert.equal(saved.auto_accept, 0, 'An existing project keeps deciding by hand');
+
+  const checkUrl = `/api/tasks/${task.id}/owner-check`;
+  assert.equal((await post(checkUrl, { needed: true, steps: 'Open the shop', record: 'Version' })).json.owner_steps, 'Open the shop');
+  assert.equal((await post(checkUrl, { needed: false })).json.owner_check, 0);
 
   // The old manual member keeps its old behaviour until the owner opens the intake.
   assert.equal((await post(`/api/tasks/${task.id}/run`, {})).status >= 400, true);

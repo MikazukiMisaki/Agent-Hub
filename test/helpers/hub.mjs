@@ -25,11 +25,17 @@ if (prompt.includes('Plan this for several workers')) {
 } else if (prompt.includes('Plan only.')) say('PLAN');
 else if (prompt.includes('You are an independent')) {
   if (prompt.includes('CHECK EXPECTED') && !prompt.includes('Automatic check passed')) throw Error('The reviewer did not see the check');
-  say('Fine\\nVERDICT: PASS');
+  const reviewer = prompt.includes('independent Reviewer');
+  if (prompt.includes('EDITS IN REVIEW')) fs.writeFileSync('app.txt', 'edited by the reviewer\\n');
+  const reject = prompt.includes('ALWAYS REJECT') || prompt.includes('REVIEWER REJECTS') && reviewer || prompt.includes('REJECT ONCE') && !prompt.includes('Broken line');
+  if (reject) say('Broken line\\nVERDICT: CHANGES_REQUESTED');
+  else say('Fine\\n' + (prompt.includes('ASK OWNER') ? '**OWNER CHECK:** Start the client and open the shop | RECORD: the client version\\n' : 'OWNER CHECK: none\\n')
+    + (prompt.includes('WITH SUBJECT') ? 'COMMIT: Greet the player on start\\n' : '') + 'VERDICT: PASS');
 } else if (prompt.includes('REPORT ONLY')) say('A report');
 else if (prompt.includes('Build your part')) { fs.mkdirSync('right', { recursive: true }); fs.writeFileSync('right/index.txt', 'right\\n'); say('Part done'); }
 else {
-  fs.writeFileSync('app.txt', prompt.includes('Automatic check failed') && !prompt.includes('NEVER FIX') || prompt.includes('GOOD FIRST') ? 'good\\n' : 'bad\\n');
+  fs.writeFileSync('app.txt', (prompt.includes('Automatic check failed') || prompt.includes('Broken line')) && !prompt.includes('NEVER FIX') || prompt.includes('GOOD FIRST') ? 'good\\n' : 'bad\\n');
+  if (prompt.includes('WORKER COMMITS')) require('node:child_process').execSync('git add -A && git commit -m own');
   say('Worker report');
 }`);
 export const command = path.join(root, process.platform === 'win32' ? 'agent.cmd' : 'agent');
@@ -44,12 +50,14 @@ export function checkScript(name, body) {
 }
 
 let count = 0;
-export async function setup(options = {}, manual = false) {
+export async function setup(options = {}, manual = false, extra = []) {
   const name = `p${count += 1}`;
   const repo = path.join(root, name);
   mkdirSync(repo);
   const run = args => runCommand('git', args, { cwd: repo });
   await run(['init', '--initial-branch=main']);
+  await run(['config', 'user.name', 'Test']);
+  await run(['config', 'user.email', 'test@example.invalid']);
   writeFileSync(path.join(repo, 'app.txt'), 'start\n');
   writeFileSync(path.join(repo, 'old.txt'), 'old\n');
   writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
@@ -60,11 +68,12 @@ export async function setup(options = {}, manual = false) {
   const worker = add('worker', 'Worker');
   const reviewer = add('reviewer', 'Reviewer');
   const member = manual ? engine.addAgent({ name: 'member', provider: 'custom', role: 'Worker', mode: 'manual', intake: true }) : null;
-  const rows = [lead, worker, reviewer, ...(member ? [member] : [])];
+  const others = extra.map(item => add(item.name, item.role, item));
+  const rows = [lead, worker, reviewer, ...(member ? [member] : []), ...others];
   const team = engine.createTeam({ name, orchestrator_agent_id: lead.id, members: rows.map(agent => ({ agent_id: agent.id, role: agent.role,
-    permissions: agent.role === 'Worker' ? ['repo:read', 'repo:write'] : ['repo:read'] })) });
+    permissions: agent.role === 'Worker' || extra.some(item => item.name === agent.name && item.write) ? ['repo:read', 'repo:write'] : ['repo:read'] })) });
   const project = await engine.createProject({ name, path: repo, team_id: team.id, auto_pipeline: true, ...options });
-  return { repo, team, project, lead, worker, reviewer, member };
+  return { repo, team, project, lead, worker, reviewer, member, others };
 }
 
 export async function settle(id, statuses, tries = 600) {

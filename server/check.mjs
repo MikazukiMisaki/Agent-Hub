@@ -1,9 +1,10 @@
+import { trackLine } from './progress.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { running, stopRun } from './adapters.mjs';
 import { db, newId, nowIso, recordEvent } from './db.mjs';
 import { git, reviewSnapshot } from './git-tools.mjs';
-import { lastWorker, reworkLimit, teamPipeline } from './pipeline.mjs';
+import { autoAccepts, reworkLimit, reworkTarget, teamPipeline } from './pipeline.mjs';
 import { addNote, openAcceptance, startReviewStage } from './stages.mjs';
 import { stopChild } from './cli-io.mjs';
 
@@ -72,6 +73,7 @@ export async function runCheck({ taskId, emit }) {
   const add = text => {
     log = log.length > MAX_LOG ? `${log.slice(0, 20_000)}\n[…]\n${(log.slice(20_000) + text).slice(-MAX_LOG / 2)}` : log + text;
     entry.output = log;
+    if (text.trim()) trackLine(entry, log, emit, { taskId, runId });
     emit?.('run.output', { taskId, runId, stream: 'stdout', text });
     if (Date.now() - saved > 1000) { saved = Date.now(); db.prepare('UPDATE runs SET output=? WHERE id=?').run(log, runId); }
   };
@@ -88,6 +90,7 @@ export async function runCheck({ taskId, emit }) {
     child.once('exit', (code, signal) => { grace = setTimeout(() => { stopChild(child, true); resolve({ code, signal }); }, 3000); });
   });
   clearTimeout(timer);
+  clearTimeout(entry.lineTimer);
   running.delete(taskId);
 
   const seconds = Math.round((Date.now() - Date.parse(startedAt)) / 1000);
@@ -138,7 +141,7 @@ function pass(task, project, report) {
   if (!task.stage) {
     const last = db.prepare("SELECT sender,body FROM messages WHERE task_id=? AND sender NOT IN ('Check','GitHub') ORDER BY rowid DESC LIMIT 1").get(task.id);
     if (report) addNote(task.id, 'Check', 'team', report);
-    return openAcceptance(task, last?.sender || 'Agent Hub', `${report ? `${report.split('\n').slice(0, 2).join('\n')}\n\n` : ''}${last?.body || task.description}`);
+    return openAcceptance(task, project, last?.sender || 'Agent Hub', `${report ? `${report.split('\n').slice(0, 2).join('\n')}\n\n` : ''}${last?.body || task.description}`);
   }
   const reviewer = ['qa', 'review'].includes(task.stage) ? null : startReviewStage(task, project, 'Agent Hub');
   if (report) addNote(task.id, 'Check', reviewer?.name || 'team', report);
@@ -146,17 +149,18 @@ function pass(task, project, report) {
 
 function reject(task, project, report) {
   recordEvent(task.id, 'check_failed', 'Agent Hub', report.split('\n').slice(0, 2).join(' · '));
-  if (!task.stage) {
+  const automatic = autoAccepts(project);
+  if (!task.stage && !automatic) {
     addNote(task.id, 'Check', 'team', report);
     db.prepare("UPDATE tasks SET status='changes_requested',progress=25 WHERE id=?").run(task.id);
     return;
   }
   // The same budget as a rejected review, so a check cannot start an endless loop.
-  const worker = lastWorker(teamPipeline(project.team_id), task.id);
+  const { agent: worker, stage } = reworkTarget(teamPipeline(project.team_id), task.id, project);
   const again = !!project.auto_pipeline && task.rework_count < reworkLimit(project.rework_limit);
   addNote(task.id, 'Check', worker.name, report);
-  db.prepare("UPDATE tasks SET status=?,stage='implement',agent_id=?,progress=25,delivery_tree='',rework_count=rework_count+? WHERE id=?")
-    .run(again ? 'queued' : 'changes_requested', worker.id, Number(again), task.id);
+  db.prepare("UPDATE tasks SET status=?,stage=?,agent_id=?,progress=25,delivery_tree='',rework_count=rework_count+?,stop_reason=? WHERE id=?")
+    .run(again ? 'queued' : 'changes_requested', stage, worker.id, Number(again), automatic && !again ? 'check_failed' : '', task.id);
   recordEvent(task.id, again ? 'auto_rework' : 'changes_requested', 'Agent Hub',
     again ? `Automatic revision ${task.rework_count + 1} requested by the check.` : 'The check failed and no automatic revision is left.');
 }

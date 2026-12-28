@@ -6,7 +6,7 @@ Run a local team of coding agents from one dashboard. Describe a change, follow 
 
 Use **New GitHub project** to create a repository or publish a clean local repository. For existing GitHub repositories use **Connect project** and enable **Automatic delivery**. Submit a **New task** using **Team workflow**. After review, the service commits the reviewed files, pushes the task branch, opens a PR and checks GitHub results. **Accept & merge** merges the approved commit and closes the linked issue. **Send back to worker** runs another review cycle on the same PR. GitHub Issue intake and automatic dispatch are separate project settings.
 
-Set a **check command** in the project settings to run your tests before every review. Agents that no CLI can start can still take part: open **work intake** on a manual agent, give it the package from the task and import its ZIP or patch.
+Set a **check command** in the project settings to run your tests before every review. Turn on **Automatic acceptance** to let a reviewer who did not write the work accept it and let Agent Hub write the commit. The overview shows who is working, on which step, for how long, and what is waiting for you. See [UPGRADE.md](UPGRADE.md) before replacing an earlier version. Agents that no CLI can start can still take part: open **work intake** on a manual agent, give it the package from the task and import its ZIP or patch.
 
 Licensed under [MIT](LICENSE). See [brand icon credits](public/icons/LICENSE.txt).
 
@@ -57,7 +57,40 @@ npm start
 
 验收后，服务再次核对 PR 仓库、分支、提交 SHA 和检查结果。优先 squash 合并，仓库禁用时使用可用的合并方式。确认合并和关联 Issue 关闭后标记完成。网络异常会有限重试，服务重启可继续交付。若 GitHub 要求其他审核或存在冲突，在任务详情查看阻塞原因并重试。服务运行时可关闭浏览器。
 
-在 **Edit team** 中用 **Duplicate** 复制 CLI 成员，分别选择角色和模型，或输入自定义模型。**Team model** 仅对当前团队生效，留空沿用 Agent 设置，指定后不会切换到全局备用模型。人数包含主控和 Dispatcher，同一人兼任只计一次。首页显示实时工作阶段、模型和耗时。
+在 **Edit team** 中用 **Duplicate** 复制 CLI 成员，分别选择角色和模型，或输入自定义模型。**Team model** 仅对当前团队生效，留空沿用 Agent 设置，指定后不会切换到全局备用模型。人数包含主控和 Dispatcher，同一人兼任只计一次。
+
+## 总览：谁在工作
+
+总览页按紧急程度排列：
+
+- **谁在工作**：每个运行中的任务一行，显示成员、任务、第几步、耗时和最新一行输出。5 分钟没有新输出时会标出来。等待交稿的成员、排队和交付中的任务排在下面，附上在等什么。当前项目在前，其他项目和空闲成员可以折叠。
+- **需要你处理**：等你决定、失败或受阻的任务，直接写出原因。
+- **最近完成**：已完成的任务和验收人。
+
+最新一行输出只取成员说的话或正在修改的文件名，不显示命令参数和推理内容。
+
+## 自动验收
+
+项目设置里的 **自动验收** 默认关闭，需要先开启 **Plan, implement and review automatically**。开启之后：
+
+1. 由审核成员的结论决定是否验收。参与过编写的成员不能审核同一个任务，没有其他审核人时由没有参与编写的主控代为审核。
+2. 验收后 Agent Hub 自己提交，提交说明取自审核人给出的一句话摘要。成员自己做的提交会先还原成未提交的变更，文件不变。
+3. 没有开启 **Automatic delivery** 时，提交只留在任务分支上，不会合并到基线分支，也不需要 GitHub 仓库。开启之后，GitHub 检查通过就自动合并。
+4. 「人工审批」页列出每项成果由谁编写、由谁验收、检查结果和改动文件数。
+
+以下情况会停下来等你决定，不会自动放行：
+
+| 情况 | 说明 |
+| --- | --- |
+| 需要实机验收 | 新建任务时标注，或在任务详情里补上。任务说明或审核报告提到需要实机验收而没有标注时，同样会停下。页面会列出要做什么、要记录什么，验收时可以写下结果 |
+| 检查多次未通过 | 检查命令在自动返工用完之后仍然失败 |
+| 审核要求修改 | 自动返工用完之后仍然没有通过 |
+| 审核人意见不一致 | 对同一份成果的结论不同，包括文件没有变化、结论却从退回变成通过 |
+| 没有独立的审核人 | 团队里的审核成员都参与过编写，或者已停用 |
+
+审核之后文件又有变化时不会提交，需要重新审核。
+
+自动验收不改变成员的权限，也不会启动桌面应用或修改凭据。任务说明会提醒成员不要做这些事，但各 CLI 实际能做什么仍由它们自己的权限设置决定。
 
 ## 审核前的自动检查
 
@@ -174,6 +207,7 @@ Qoder、ZCode 和 WorkBuddy 桌面版没有被当作 CLI 运行时。Qoder、ZCo
 - 每个任务独立 Git Worktree；并行任务由确定性队列调度。
 - GitHub Issue 和评论同步、PR 列表、审批后评论发布、按项目启用自动交付。
 - 审核前运行项目自己的检查命令，未通过时带着输出返工。
+- 可按项目开启自动验收：独立审核人验收，Agent Hub 提交，实机验收和有争议的情况留给你。
 - 没有 CLI 的成员通过工作包和 ZIP、补丁交稿。
 - 审批中心、运行日志、用量汇总、自然语言本地状态查询、深浅主题、中文 / English 切换与更易读的默认字号。
 - 本地 API 仅绑定 `127.0.0.1`；Agent Hub 不保存厂商 OAuth Token 或 API Key。

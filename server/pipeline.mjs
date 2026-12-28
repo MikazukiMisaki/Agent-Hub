@@ -60,10 +60,43 @@ export function teamPipeline(teamId) {
   const review = cli.find((m) => m.id !== plan?.id && ['Reviewer', 'QA'].includes(m.role));
   if (!plan || !implement || !review) throw new Error('Team workflow requires three enabled CLI agents: an orchestrator, a worker with write access, and a reviewer or QA. The worker may also be a manual member with work intake switched on.');
   const qa = cli.find((m) => m.role === 'QA' && m.id !== plan.id && m.id !== review.id);
+  // Members who may accept work they did not write. The orchestrator only plans, so it can step in last.
+  const reviewers = [review, ...cli.filter((m) => m.id !== plan.id && m.id !== review.id && ['Reviewer', 'QA'].includes(m.role)), plan];
   // Joining parallel parts needs a build at hand, so a CLI worker does it where the team has one.
-  return { plan, implement, integrate: workers.find((m) => m.mode === 'cli') || implement, workers, qa, review };
+  return { plan, implement, integrate: workers.find((m) => m.mode === 'cli') || implement, workers, qa, review, reviewers };
 }
 
-export function holdsStage(team, stage, agentId) {
+// With automatic acceptance any reviewer may take the review, because the usual one may have written the work.
+export function holdsStage(team, stage, agentId, anyReviewer = false) {
+  if (anyReviewer && ['qa', 'review'].includes(stage)) return team.reviewers.some(member => member.id === agentId);
   return ['part', 'implement', 'integrate'].includes(stage) ? team.workers.some(worker => worker.id === agentId) : team[stage]?.id === agentId;
+}
+
+export const autoAccepts = project => !!(project.auto_accept && project.auto_pipeline);
+
+// Everyone who ran on the files of this task or its parts, even if the run failed halfway.
+export function authorsOf(taskId) {
+  return new Set(db.prepare(`SELECT DISTINCT agent_id FROM runs WHERE agent_id IS NOT NULL AND stage IN ('','implement','integrate','part')
+    AND (task_id=? OR task_id IN (SELECT id FROM tasks WHERE parent_id=?))`).all(taskId, taskId).map(run => run.agent_id));
+}
+
+// Choose who checks the work next. A member who wrote any of it never does. Null means nobody is left.
+export function independentReviewer(team, taskId, stage) {
+  const authors = authorsOf(taskId);
+  const free = team.reviewers.filter(member => !authors.has(member.id));
+  const review = free.find(member => member.id === team.review.id) || free.find(member => member.id !== team.qa?.id) || free[0];
+  const qa = free.find(member => member.id === team.qa?.id && member.id !== review.id);
+  if (!review) return null;
+  return stage !== 'review' && qa ? { stage: 'qa', agent: qa } : { stage: 'review', agent: review };
+}
+
+// Where a rejected result goes. A task given to one member goes back to that member and keeps no stage.
+export function reworkTarget(team, taskId, project) {
+  if (autoAccepts(project)) {
+    const run = db.prepare("SELECT agent_id,stage FROM runs WHERE task_id=? AND stage IN ('','implement','integrate') AND status='completed' ORDER BY rowid DESC LIMIT 1").get(taskId);
+    const agent = run?.stage === '' && db.prepare(`SELECT a.id,a.name,a.provider,a.mode,a.intake FROM agents a JOIN team_members m ON m.agent_id=a.id
+      WHERE a.id=? AND m.team_id=? AND a.enabled=1`).get(run.agent_id, project.team_id);
+    if (agent && (agent.mode === 'cli' || takesIntake(agent))) return { agent, stage: '' };
+  }
+  return { agent: lastWorker(team, taskId), stage: 'implement' };
 }

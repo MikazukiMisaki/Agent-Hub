@@ -11,7 +11,7 @@ export async function githubStatus() {
     return { connected: true, message: 'GitHub CLI 已登录', detail: stdout.split(/\r?\n/).filter((line) => line.includes('Logged in to github.com')).map((line) => line.trim()).join('\n') };
   } catch (error) {
     const text = `${error.stderr || ''} ${error.message || ''}`;
-    return { connected: false, message: text.includes('not logged') || text.includes('not logged in') ? '请先运行 gh auth login' : '无法连接 GitHub CLI', detail: text.slice(0, 280) };
+    return { connected: false, message: text.includes('not logged') || text.includes('not logged in') ? '请先运行 gh auth login' : '无法连接 GitHub CLI', detail: error.message.slice(0, 280) };
   }
 }
 

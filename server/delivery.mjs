@@ -1,7 +1,8 @@
 import { db, newId, nowIso, recordEvent } from './db.mjs';
-import { assertGitIdle, baseBranch, githubName, gitStatus, publishReviewed } from './git.mjs';
+import { assertGitIdle, baseBranch, githubName, commitReviewed, gitStatus, publishReviewed } from './git.mjs';
 import { gh, git } from './git-tools.mjs';
-import { lastWorker, teamPipeline } from './pipeline.mjs';
+import { autoAccepts, reworkTarget, teamPipeline } from './pipeline.mjs';
+import { askForMerge, clearToMerge, commitMessage } from './acceptance.mjs';
 
 const active = new Set();
 const githubCLI = { command:gh, repositoryName:githubName };
@@ -36,7 +37,7 @@ function validateIssue(task, repo) {
 
 function update(task, state, status='delivering', head=task.delivery_head) {
   db.prepare(`UPDATE tasks SET status=?,delivery_state=?,delivery_head=?,delivery_error='',retry_at='',delivery_attempts=0,
-    progress=CASE WHEN ?='completed' THEN 100 ELSE 95 END,updated_at=? WHERE id=?`).run(status,state,head,status,nowIso(),task.id);
+    progress=CASE WHEN ?='completed' THEN 100 ELSE 95 END,stop_reason=CASE WHEN ?='completed' THEN '' ELSE stop_reason END,updated_at=? WHERE id=?`).run(status,state,head,status,status,nowIso(),task.id);
 }
 
 function askOwner(task) {
@@ -44,8 +45,7 @@ function askOwner(task) {
   db.exec('BEGIN IMMEDIATE');
   try {
     update(task,'ready','awaiting_approval');
-    db.prepare(`INSERT INTO approvals (id,task_id,kind,title,body,status,created_at) VALUES (?,?,'review',?,?,'pending',?)`)
-      .run(newId(),task.id,task.title,report?.body || 'Independent review passed.',nowIso());
+    askForMerge(task,report?.body || 'Independent review passed.');
     recordEvent(task.id,'delivery_ready','Agent Hub',`Ready for acceptance · ${task.pr_url} · ${task.delivery_head.slice(0,8)}`);
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -53,11 +53,11 @@ function askOwner(task) {
 
 // Called inside the acceptance transaction, or when a CI check rejects a change.
 export function rework(task, project, note, human) {
-  const worker = lastWorker(teamPipeline(project.team_id), task.id);
+  const { agent: worker, stage } = reworkTarget(teamPipeline(project.team_id), task.id, project);
   const run = human || task.rework_count < project.rework_limit;
-  db.prepare(`UPDATE tasks SET status=?,stage='implement',agent_id=?,progress=25,attempts=0,delivery_state='',delivery_tree='',check_pending=0,
+  db.prepare(`UPDATE tasks SET status=?,stage=?,agent_id=?,progress=25,attempts=0,delivery_state='',delivery_tree='',check_pending=0,stop_reason='',
     rework_count=?,retry_at='',delivery_error='',updated_at=? WHERE id=?`)
-    .run(run?'queued':'changes_requested',worker.id,human ? 0 : task.rework_count+Number(run),nowIso(),task.id);
+    .run(run?'queued':'changes_requested',stage,worker.id,human ? 0 : task.rework_count+Number(run),nowIso(),task.id);
   db.prepare(`INSERT INTO messages (id,task_id,sender,recipient,body,created_at) VALUES (?,?,?,?,?,?)`)
     .run(newId(),task.id,human?'Human Owner':'GitHub checks',worker.name,note.trim() || 'Please revisit the requirements and revise your work.',nowIso());
   recordEvent(task.id,run?'rework_queued':'changes_requested',human?'Human Owner':'Agent Hub',note || 'Revision requested.');
@@ -112,6 +112,10 @@ export async function finishReport(id) {
 }
 
 async function advance(task, project, github) {
+  if (task.delivery_state === 'commit') {
+    const { head } = await commitReviewed(task.id,await commitMessage(task));
+    return update(task,'','completed',head);
+  }
   const repo = project.github_repo;
   validateIssue(task,repo);
   const base = baseBranch(project);
@@ -124,7 +128,7 @@ async function advance(task, project, github) {
     return update(task,'reported','completed');
   }
   if (task.delivery_state === 'publish') {
-    const { head } = await publishReviewed(task.id,github);
+    const { head } = await publishReviewed(task.id,github,autoAccepts(project) ? await commitMessage(task) : '');
     update(task,'checks','delivering',head);
     return;
   }
@@ -157,7 +161,11 @@ async function advance(task, project, github) {
       return;
     }
   }
-  if (task.delivery_state === 'checks') return askOwner(task);
+  if (task.delivery_state === 'checks') {
+    if (!clearToMerge(task,project)) return askOwner(task);
+    recordEvent(task.id,'delivery_accepted','Agent Hub',`GitHub checks passed. Merging the accepted changes · ${task.delivery_head.slice(0,8)}`);
+    return update(task,'merge');
+  }
   if (!['merge','close'].includes(task.delivery_state)) throw new Error('Invalid delivery phase.');
   if (pr.state !== 'MERGED') {
     if (['CHANGES_REQUESTED','REVIEW_REQUIRED'].includes(pr.reviewDecision) || !['CLEAN','HAS_HOOKS'].includes(pr.mergeStateStatus)) {
@@ -214,13 +222,13 @@ export function retryDelivery(id) {
 export async function reviseBlockedDelivery(id, note, command=gh) {
   assertGitIdle(id);
   const task = db.prepare(`SELECT * FROM tasks WHERE id=? AND status='delivery_failed' AND stage='review'
-    AND delivery_state IN ('publish','checks','merge') AND delivery_tree<>''`).get(id);
+    AND delivery_state IN ('commit','publish','checks','merge') AND delivery_tree<>''`).get(id);
   if (!task || typeof note !== 'string') throw new Error('This delivery cannot be revised.');
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(task.project_id);
   const head = (await git(task.worktree,['rev-parse','HEAD'])).trim();
   if (head !== task.delivery_head) {
     const [tree,parents] = (await git(task.worktree,['show','-s','--format=%T%n%P',head])).trim().split('\n');
-    if (task.delivery_state !== 'publish' || parents?.trim() !== task.delivery_head || tree !== task.delivery_tree) {
+    if (!['commit','publish'].includes(task.delivery_state) || parents?.trim() !== task.delivery_head || tree !== task.delivery_tree) {
       throw new Error('Restore the reviewed branch before sending it back.');
     }
   }

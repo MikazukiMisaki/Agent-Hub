@@ -160,6 +160,19 @@ for (const [table, column, definition] of [
   ['tasks', 'intake_head', "TEXT NOT NULL DEFAULT ''"],
   ['tasks', 'intake_undo', "TEXT NOT NULL DEFAULT ''"],
   ['tasks', 'intake_report', "TEXT NOT NULL DEFAULT ''"],
+  ['projects', 'auto_accept', 'INTEGER NOT NULL DEFAULT 0'],
+  // A check that only the owner can do, such as one in the real client.
+  ['tasks', 'owner_check', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'owner_steps', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'owner_record', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'owner_check_from', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'stop_reason', "TEXT NOT NULL DEFAULT ''"],
+  ['tasks', 'commit_subject', "TEXT NOT NULL DEFAULT ''"],
+  ['approvals', 'decided_by', "TEXT NOT NULL DEFAULT ''"],
+  ['approvals', 'evidence', "TEXT NOT NULL DEFAULT ''"],
+  ['approvals', 'reason', "TEXT NOT NULL DEFAULT ''"],
+  ['approvals', 'tree', "TEXT NOT NULL DEFAULT ''"],
+  ['approvals', 'note', "TEXT NOT NULL DEFAULT ''"],
 ]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((field) => field.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -205,6 +218,11 @@ if (runAgentForeignKey?.on_delete !== 'SET NULL' || runAgentColumn?.notnull) {
 
 if (!db.prepare('PRAGMA table_info(runs)').all().some((column) => column.name === 'stage')) {
   db.exec("ALTER TABLE runs ADD COLUMN stage TEXT NOT NULL DEFAULT ''");
+}
+for (const column of ['verdict', 'tree']) {
+  if (!db.prepare('PRAGMA table_info(runs)').all().some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
+  }
 }
 db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_events_task_created ON events(task_id, created_at DESC);

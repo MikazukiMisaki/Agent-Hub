@@ -239,7 +239,7 @@ export function submitWork(taskId, input, emit) {
       if (task.stage === 'part') db.prepare("UPDATE tasks SET status='completed',progress=100 WHERE id=?").run(taskId);
       else if (project.check_command && changed) queueCheck(taskId, project.check_command);
       else if (task.stage) startReviewStage(task, project, agent.name);
-      else openAcceptance(task, agent.name, report);
+      else openAcceptance(task, project, agent.name, report);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     emit?.('task.updated', { taskId });

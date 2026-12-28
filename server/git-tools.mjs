@@ -4,6 +4,7 @@ import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
+import { explainError } from './util.mjs';
 
 const exec = promisify(execFile);
 
@@ -27,9 +28,7 @@ async function runNative(command, cwd, args, { input, diff = false, timeout = 30
   try { return (await job).stdout; }
   catch (error) {
     if (diff && error.code === 1) return error.stdout;
-    const message = error.killed ? `${command} timed out. Refresh to verify the latest state.`
-      : error.stderr?.trim() || error.stdout?.trim() || `${command} failed. Check the CLI installation and worktree.`;
-    throw new Error(message.replace(/(https?:\/\/)[^\s/]+@/gi, '$1').slice(-1200));
+    throw explainError(error, command, args[0] === '--literal-pathspecs' ? args.slice(1) : args, cwd);
   }
 }
 
