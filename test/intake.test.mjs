@@ -7,10 +7,19 @@ import { checkScript, db, engine, makeZip, settle, setup } from './helpers/hub.m
 const { importWork, submitWork, taskBrief, taskPackage, undoImport } = await import('../server/intake.mjs');
 const { readZip, safePath } = await import('../server/unzip.mjs');
 const { runCommand } = await import('../server/util.mjs');
+const { git: gitTool, reviewSnapshot } = await import('../server/git-tools.mjs');
 const good = checkScript('good', "if (require('node:fs').readFileSync('app.txt', 'utf8') !== 'good\\n') { console.error('expected good'); process.exit(3); }");
 const start = (project, extra = {}) => engine.createTask({ title: 'Change app', description: 'CHECK EXPECTED', project_id: project.id, status: 'queued', ...extra });
 const file = (task, name) => path.join(task.worktree, name);
 const read = (task, name) => readFileSync(file(task, name), 'utf8');
+// Git for Windows checks text files out with CRLF by default. Test both settings on every system: the worktree follows
+// the setting, and what Git records keeps LF.
+const lineEndings = [{ crlf: false, eol: '\n' }, { crlf: true, eol: '\r\n' }];
+const setLineEndings = (repo, crlf) => runCommand('git', ['config', 'core.autocrlf', String(crlf)], { cwd: repo });
+const recorded = async (task, name) => {
+  const { tree } = await reviewSnapshot(task.worktree);
+  return gitTool(task.worktree, ['cat-file', 'blob', `${tree}:${name}`]);
+};
 const done = ['awaiting_approval', 'awaiting_review', 'failed', 'changes_requested'];
 const wait = id => settle(id, ['waiting_member', ...done]);
 
@@ -50,18 +59,25 @@ test('a member outside the Hub gets a package, and the returned ZIP goes through
   await assert.rejects(importWork(id, makeZip([{ name: 'repo/app.txt', data: 'late\n' }])), { statusCode: 409 });
 });
 
-test('single tasks accept patches, undo imports and keep commits as one set of changes', async () => {
-  const { project, member } = await setup({}, true);
+for (const { crlf, eol } of lineEndings) test(`single tasks accept patches, undo imports and keep commits as one set of changes (autocrlf ${crlf})`, async () => {
+  const { repo, project, member } = await setup({}, true);
+  await setLineEndings(repo, crlf);
   const { id } = start(project, { agent_id: member.id });
   let task = await wait(id);
   assert.equal(task.status, 'waiting_member', JSON.stringify(task.events));
   const patch = '--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-start\n+patched\n';
   assert.deepEqual((await importWork(id, `Here it is\n\`\`\`diff\n${patch}\`\`\`\n`)).files, ['app.txt']);
   await assert.rejects(importWork(id, patch), /does not fit/);
-  assert.equal(read(task, 'app.txt'), 'patched\n');
+  assert.equal(read(task, 'app.txt'), `patched${eol}`);
+  assert.equal(await recorded(task, 'app.txt'), 'patched\n');
   await undoImport(id);
-  assert.equal(read(task, 'app.txt'), 'start\n');
+  assert.equal(read(task, 'app.txt'), `start${eol}`);
+  assert.equal(await recorded(task, 'app.txt'), 'start\n');
   await assert.rejects(undoImport(id), { statusCode: 409 });
+  // A patch copied from a Windows editor has CRLF line endings.
+  assert.deepEqual(await importWork(id, patch.replaceAll('\n', '\r\n')), { files: ['app.txt'], warnings: [], report: '' });
+  assert.equal(await recorded(task, 'app.txt'), 'patched\n');
+  await undoImport(id);
   await assert.rejects(importWork(id, 'no patch'), /No patch found/);
   await assert.rejects(importWork(id, 'diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\n'), /Links/);
   await assert.rejects(importWork(id, '--- a/../x.txt\n+++ b/../x.txt\n@@ -0,0 +1 @@\n+x\n'), /does not fit/);
@@ -120,8 +136,9 @@ test('a bad ZIP is refused and leaves the worktree as it was', async () => {
   assert.equal(existsSync(file(task, 'node_modules')), false);
 });
 
-test('parts can go to a member while other workers build theirs', async () => {
-  const { project, member } = await setup({ check_command: checkScript('parts', "for (const f of ['left/index.txt', 'right/index.txt']) require('node:fs').readFileSync(f)") }, true);
+for (const { crlf, eol } of lineEndings) test(`parts can go to a member while other workers build theirs (autocrlf ${crlf})`, async () => {
+  const { repo, project, member } = await setup({ check_command: checkScript('parts', "for (const f of ['left/index.txt', 'right/index.txt']) require('node:fs').readFileSync(f)") }, true);
+  await setLineEndings(repo, crlf);
   const { id } = start(project, { parallel: true });
   let part;
   for (let i = 0; i < 400 && part?.status !== 'waiting_member'; i += 1) {
@@ -136,8 +153,10 @@ test('parts can go to a member while other workers build theirs', async () => {
   // The integration step is implementation work too, but it needs a CLI.
   const task = await settle(id, done);
   assert.equal(task.status, 'awaiting_approval', JSON.stringify(task.events));
-  assert.equal(read(task, 'left/index.txt'), 'left\n');
-  assert.equal(read(task, 'right/index.txt'), 'right\n');
+  for (const name of ['left', 'right']) {
+    assert.equal(read(task, `${name}/index.txt`), `${name}${eol}`);
+    assert.equal(await recorded(task, `${name}/index.txt`), `${name}\n`);
+  }
   assert.ok(task.runs.some(run => run.stage === 'check' && run.status === 'completed'));
 });
 
